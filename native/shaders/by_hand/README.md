@@ -14,11 +14,26 @@ Nearly all of the work written by hand is that of **recompdev/Tequila** (`shader
 * what the title rounds to half is rounded to the nearest, not cut (`71883e40620a567a`, 50 places), and sums are added in the title's order where that
   brought the results closer (`34fb51b8a0312e82`, `940c2635dc1312f4`, `f0c91b4d2578f5bf`).
 
-To make them again: `python -I build.py <dxc.exe> <folder> [hash ...]`. With dxc 1.9.2602 of the Windows SDK 10.0.26100 the same bytes come out, but for `2da4beb386509b77` and
-`982f3cccd5c04294`, of which the forms changed by rule (below) are used. `LARP_PC_RENDER_SWAP=<folder>` tries a changed one without a build. When the translator
-binds a program otherwise, its registers have to be compared again and its mark in `by_hand.rs` renewed (`they_all_fit_the_pack` says which).
+## To make them again
 
-`2dc364df5d3278b8` has no source here: it is `shaders/replace/2dc364df5d3278b8.compute.hlsl` of this repository with the registers of the pack.
+All 24, from the folder `native`, with the Windows SDK 10.0.26100 (dxc 1.9.2602; `dxcompiler.dll` and `dxil.dll` lie beside `dxc.exe`):
+
+```text
+packtool unpack <render.pack> <pack>
+python -I shaders/by_hand/build.py <folder of dxc.exe> <folder to write to> --pack <pack> [hash ...]
+```
+
+`render.pack` is the one the launcher prepared, in `cache/native/<number>`. Each program that comes out is compared with the finished one; with these tools all
+24 are the same bytes. Three kinds of them:
+
+* 16 are compiled from the sources in this folder.
+* `2dc364df5d3278b8` is `shaders/replace/2dc364df5d3278b8.compute.hlsl` of this repository. `build.py` has the registers of the pack for it.
+* Seven are the pack's own programs, changed by rule (below): `17e736204a05a105`, `24da8a76ee9d2bda`, `2da4beb386509b77`, `34992f2b65a789a5`, `5964b734c70b91eb`,
+  `6529806404cec985`, `982f3cccd5c04294`. Only they need the pack; without `--pack` they are left out. For each: `dxc -dumpbin`, the rule, IDxcAssembler, IDxcValidator.
+  `2da4beb386509b77` and `982f3cccd5c04294` have a source here as well, which is slower and is not used.
+
+`LARP_PC_RENDER_SWAP=<folder>` tries a changed one without a build. When the translator binds a program otherwise, its registers have to be compared again and its
+mark in `by_hand.rs` renewed (`they_all_fit_the_pack` says which).
 
 Times are of one RX 9060 XT without the title, on kept passes and draws of real frames: a dispatch, or one of 256 draws. "Apart" is how
 far the results are from the pack's program over all kept passes; buffers that differ by themselves when the pack's program runs twice are left out
@@ -51,11 +66,12 @@ Left out because the results differ and the reason is not known: `a53a7977` (-35
 
 ## The pack's own programs, two things changed
 
-No source here: the pack's machine text was changed by rule (`by_rule.py`), put together again and measured in the same way.
+No source here: the pack's machine text was changed by rule (`by_rule.py`, tests in `test_by_rule.py`), put together again and measured in the same way.
 
 * The long rounding to half (some 20 whole-number operations) became the card's own conversion with the rounding to the nearest even before it. Only seven
   compute programs of the pack hold it, 360 places in all. It is the same for every number but those below the smallest normal half, which can be one step off, and those between the largest half and infinity.
-* The checks that "nought times anything is nought" are gone. They were kept on purpose: nought times infinity gives no number, and a denoiser hands that
+* The checks that "nought times anything is nought" are gone, where the number that is checked is one of the two that are multiplied (`z == 0 ? 0 : x * y`
+  stays). They were kept on purpose: nought times infinity gives no number, and a denoiser hands that
   on from frame to frame. So whatever is no number is written as nought, at the rounding or at the store. No kept pass had one, so this is not proven on real frames.
 
 | program | pack | here | apart |

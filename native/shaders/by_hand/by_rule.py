@@ -3,17 +3,41 @@
 python -I by_rule.py <in.ll> <out.ll> half|zero|safe|halfsafe
 
 `in.ll` is what `dxc -dumpbin` prints of the program; what comes out has to be put together and validated again (IDxcAssembler, IDxcValidator).
-half: the long rounding to half by the card's own conversion, rounded to the nearest even before it.  zero: without "nought times anything is nought".
+half: the long rounding to half by the card's own conversion, rounded to the nearest even before it.  zero: without "nought times anything is nought"
+(a check of any other number than the two that are multiplied stays).
 safe: as zero, and what is no number is written as nought.  halfsafe: both.  Unused declarations have to go, which is done here too."""
 import re
 import sys
 
 
 def zero(t):
-    mul=set(re.findall(r'(%\d+) = fmul ',t)); oeq=set(re.findall(r'(%\d+) = fcmp (?:fast )?(?:oeq|ueq) float (?:%\d+, 0\.0+e\+00|0\.0+e\+00, %\d+)',t)); oeq|={m[0] for m in re.findall(r'(%\d+) = or i1 (%\d+), (%\d+)',t) if m[1] in oeq and m[2] in oeq}
-    une=set(re.findall(r'(%\d+) = fcmp (?:fast )?(?:une|one) float (?:%\d+, 0\.0+e\+00|0\.0+e\+00, %\d+)',t))
-    def f(m): return f'{m[1]}select i1 false, float 0.000000e+00, float {m[3]}' if m[2] in oeq and m[3] in mul else m[0]
-    return re.sub(r'(= )select i1 (%\d+), float 0\.0+e\+00, float (%\d+)',f,t)
+    # x == 0 || y == 0 ? 0 : x * y  becomes  x * y. Only where each number that is checked is one of the two that are multiplied: z == 0 ? 0 : x * y
+    # is a choice of the program's own and stays.
+    D = dict(re.findall(r'(?m)^  (%\d+) = (.*?)(?:  ;.*)?$', t))
+
+    def checked(k):
+        # the numbers k says are nought, none if it says anything else
+        d = D.get(k, '')
+        m = re.match(r'fcmp (?:fast )?(?:oeq|ueq) float (?:(%\d+), 0\.0+e\+00|0\.0+e\+00, (%\d+))$', d)
+        if m:
+            return {m[1] or m[2]}
+        m = re.match(r'or i1 (%\d+), (%\d+)$', d)
+        of = [checked(k) for k in m.groups()] if m else []
+        return of[0] | of[1] if of and all(of) else set()
+
+    def bare(k):
+        # without a change of sign or a size taken, which are nought just when the number is
+        m = re.match(r'(?:fsub (?:fast )?float -0\.0+e\+00, (%\d+)|call float @dx\.op\.unary\.f32\(i32 6, float (%\d+)\))$', D.get(k, ''))
+        return bare(m[1] or m[2]) if m else k
+
+    def f(m):
+        product = re.match(r'fmul (?:fast )?float (\S+), (\S+)$', D.get(m[3], ''))
+        those = {bare(k) for k in checked(m[2])}
+        if not product or not those or not those <= {bare(k) for k in product.groups()}:
+            return m[0]
+        return f'{m[1]}select i1 false, float 0.000000e+00, float {m[3]}'
+
+    return re.sub(r'(= )select i1 (%\d+), float 0\.0+e\+00, float (%\d+)', f, t)
 
 
 def computed(k,D):

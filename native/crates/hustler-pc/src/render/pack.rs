@@ -83,7 +83,7 @@ impl Drop for Map {
     }
 }
 
-/// The code of a program: a DXIL container in the mapped file, or one this program brings along ([`super::by_hand`]).
+/// The code of a program: a DXIL container in the mapped file, or one that stays in memory.
 #[derive(Clone)]
 pub struct Code(Held);
 
@@ -197,6 +197,12 @@ impl Pack {
         Code(Held::Mapped { map: self.map.clone(), at: entry.at + entry.bindings, len: entry.code })
     }
 
+    /// The keys of its joined programs of `stage`, rising.
+    #[cfg(test)]
+    pub(crate) fn joined_keys(&self, stage: Stage) -> impl Iterator<Item = u64> + '_ {
+        self.programs.iter().filter(move |e| e.form == JOINED && e.stage == stage).map(|e| e.hash)
+    }
+
     fn by_hand(&self, hash: u64, stage: Stage, entry: &Entry) -> Option<Code> {
         if !self.by_hand {
             return None;
@@ -209,12 +215,6 @@ impl Pack {
                 None
             }
         }
-    }
-
-    /// The keys of its joined programs of `stage`, rising.
-    #[cfg(test)]
-    pub(crate) fn joined_keys(&self, stage: Stage) -> impl Iterator<Item = u64> + '_ {
-        self.programs.iter().filter(move |e| e.form == JOINED && e.stage == stage).map(|e| e.hash)
     }
 
     /// The programs it has as they are.
