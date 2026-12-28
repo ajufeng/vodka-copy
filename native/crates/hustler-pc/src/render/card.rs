@@ -31,6 +31,7 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     amd: bool,
+    rx_9000: bool,
     pub(super) nvidia: bool,
     pub(super) memory: u64,
     /// (Kept, so that the samplers keep their places.)
@@ -216,6 +217,10 @@ pub(super) fn is_amd() -> bool {
     get().is_some_and(|card| card.amd)
 }
 
+pub(super) fn is_rx_9000() -> bool {
+    get().is_some_and(|card| card.rx_9000)
+}
+
 #[cfg(test)]
 pub(super) fn test_card(vendor: u32) -> Option<IDXGIAdapter1> {
     cards().ok()?.into_iter().find(|(_, desc)| desc.VendorId == vendor).map(|(card, _)| card)
@@ -389,7 +394,7 @@ pub(super) fn make() -> Result<(), String> {
         };
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
-        let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, rx_9000: is_radeon_rx_9000(said.VendorId, &said.Description), nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

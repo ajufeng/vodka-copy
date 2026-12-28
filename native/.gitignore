@@ -8,3 +8,5 @@
 *.bin
 *.ini
 *.log
+# Finished programs that are part of the build (shaders/by_hand).
+!crates/hustler-pc/shaders/by_hand/*.dxil
