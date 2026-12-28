@@ -68,5 +68,6 @@ No source here: the pack's machine text was changed by rule (`by_rule.py`), put 
 | `2da4beb386509b77` | 0.038 ms | 0.032 ms | 3 passes, none (faster than the one by hand) |
 | `982f3cccd5c04294` | 0.102 ms | 0.097 ms | 3 passes, none |
 
-In the title, one run each, the programs in turns against `39f0e9aeb156a61c` and `2dc364df5d3278b8` alone: 0.71 +- 0.10 and 0.71 +- 0.07 ms of 19.5 saved downtown,
-0.60 +- 0.07 of 18.1 on the Port Gellhorn road; the same programs against themselves 0.06 +- 0.09. Another window lay over the title in these runs. Mesh programs took no part in the turns.
+In the title, 1.1.4 beta 2 with VIrage, the same build with the switch off and on, 1440p, FSR Quality, no frame generation, two runs each in the order
+on, off, off, on after a warm-up: downtown 21.41 -> 19.72 ms (+8.5 % frames), the Port Gellhorn road 19.17 -> 17.95 ms (+6.8 %). Beta 2 as released took
+21.36 and 19.14 ms. More than half of it comes from `39f0e9aeb156a61c`. The mesh programs were not timed by themselves in the title.
