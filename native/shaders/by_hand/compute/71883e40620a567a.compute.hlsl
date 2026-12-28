@@ -250,7 +250,8 @@ void stageSample(uint i, int2 origin, uint stepSize, float gain, float tone)
         rgb = radiance[source].rgb;
     }
 #endif
-    uint2 h = f32tof16(float2(source));
+    // To the nearest: from 2048 on a half cannot hold every pixel, and f32tof16 cuts.
+    uint2 h = f32tof16(zHalf(float2(source)));
     float3 c = compress(rgb, gain, tone);
     // Unsigned source coordinates leave the half-y sign bit clear.
     // Mark empty samples once so only populated taps need the three planes.
@@ -262,7 +263,7 @@ void stageSample(uint i, int2 origin, uint stepSize, float gain, float tone)
 
 void moments(int center, uint2 pixel, out float3 mean, out float3 sigma, out bool populated)
 {
-    float2 pos = f16tof32(f32tof16(float2(pixel)));
+    float2 pos = zHalf(float2(pixel));
     float3 sum = 0, squares = 0;
     uint weight = 0;
     // Match the column-major accumulation and round only the running

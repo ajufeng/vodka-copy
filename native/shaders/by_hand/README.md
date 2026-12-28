@@ -11,7 +11,7 @@ Nearly all of the work written by hand is that of **recompdev/Tequila** (`shader
 * mesh programs in `mesh`: 128 vertices and 128 triangles are announced at once, and what is not used shows nothing. Counting first was slower on
   RDNA 4. `mesh_counted` holds what is faster as its authors have it.
 * whole-number textures are read as such, and what our pack does not bind is reached through the title's own table of views;
-* what the title rounds to half is rounded to the nearest, not cut (`71883e40620a567a`, 50 places), and sums are added in the title's order where that
+* what the title rounds to half is rounded to the nearest, not cut (`71883e40620a567a`, 52 places), and sums are added in the title's order where that
   brought the results closer (`34fb51b8a0312e82`, `940c2635dc1312f4`, `f0c91b4d2578f5bf`).
 
 ## To make them again
@@ -37,7 +37,7 @@ mark in `by_hand.rs` renewed (`they_all_fit_the_pack` says which).
 
 Times are of one RX 9060 XT without the title, on kept passes and draws of real frames: a dispatch, or one of 256 draws. "Apart" is how
 far the results are from the pack's program over all kept passes; buffers that differ by themselves when the pack's program runs twice are left out
-of it. Other cards were not tried.
+of it. Other cards were not tried. These passes are 1712x960 (FSR Quality at 1440p); 2560x1440 is below the table.
 
 | program | what it does | pack | here | apart |
 | --- | --- | --- | --- | --- |
@@ -59,6 +59,22 @@ of it. Other cards were not tried.
 | `ea2eadde55090b27` | mesh, 14 and 25 groups | 0.567, 0.961 us | 0.448, 0.750 us | positions none, the rest at most 0.008 % |
 | `4ee6e34d8e008c63` | mesh, 3 groups | 0.570 us | 0.487 us | positions none, the rest at most 0.00003 % |
 | `792314eae4f7da77` | mesh, 1 group | 0.201 us | 0.147 us | positions none, the rest at most 0.005 % |
+
+At 2560x1440 (FSR at native resolution), one pass each of eight of them, downtown:
+
+| program | pack | here | apart |
+| --- | --- | --- | --- |
+| `2dc364df5d3278b8` | 1.399 ms | 1.013 ms | 1075 words, 14 by more than 4 % |
+| `71883e40620a567a` | 1.188 ms | 0.387 ms | 265 words, none by more than 4 % |
+| `34fb51b8a0312e82` | 0.755 ms | 0.574 ms | 8201 words, 48 by more than 4 % |
+| `f0c91b4d2578f5bf` | 0.366 ms | 0.251 ms | the normal at 4 % of the points, at 0.2 % by more than 4 %; another random choice of the layer at 0.3 % |
+| `982f3cccd5c04294` | 0.346 ms | 0.327 ms | none |
+| `488b12f581b37bfc` | 0.221 ms | 0.206 ms | 21 words, 2 by more than 4 % |
+| `6529806404cec985` | 0.116 ms | 0.115 ms | 88 words, none by more than 4 % |
+| `bad01f53f53248e5` | 0.082 ms | 0.083 ms | none |
+
+Compare at more than 2048 pixels too: from there on a half cannot hold every whole number. `71883e40620a567a` once cut the pixel's place there and
+was wrong right of that column, which no narrower pass showed.
 
 Tried and left out, slower than the pack's on this card: `57724872` +9 %, `11bbed94` +21 %, `ab5455fc` +100 %, `0a5ecfee` +21 %, `0c02` +43 %,
 `1171` +30 %, `5b6eed17` +20 %, `5c6224a6` +55 %, `bfad` +108 %; mesh `29f7805f` +21 %, `df4b2c77` +32 % (+415 % as it was), `a6a6702e` +16 %, `5cde73a5`.
