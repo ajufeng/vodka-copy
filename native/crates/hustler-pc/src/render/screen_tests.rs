@@ -191,22 +191,51 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
 }
 
 #[test]
+fn panel_recording_can_be_abandoned_without_losing_an_older_reader() {
+    let mut usage = SheetUse::default();
+    for _ in 0..100 {
+        usage.record(1);
+        assert_eq!(usage.until, 1);
+        usage.cancel_after(0);
+        assert_eq!(usage.until, 0);
+    }
+    usage.record(5);
+    usage.record(7);
+    usage.record(7);
+    usage.cancel_after(6);
+    assert_eq!(usage.until, 5);
+}
+
+#[test]
+fn panel_submission_survives_a_later_error_without_holding_unused_sheets() {
+    let mut current = SheetUse::default();
+    let mut idle = SheetUse::default();
+    current.record(1);
+    idle.record(1);
+    current.record(7);
+    for usage in [&mut current, &mut idle] {
+        usage.cancel_after(7);
+    }
+    assert_eq!(current.until, 7);
+    assert_eq!(idle.until, 1);
+}
+
+#[test]
 fn panel_uploads_release_the_source_and_wait_for_the_fence_before_reuse() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(gpu) = Gpu::get() else { return };
     let mut sheets = Vec::new();
     let first = Arc::new(panel([0, 0], [8, 8], 1));
     let source = Arc::downgrade(&first);
-    let address = Sheet::of(&mut sheets, &gpu.device, &first, 0).unwrap();
-    assert_eq!(Sheet::of(&mut sheets, &gpu.device, &first, 0).unwrap(), address);
-    sheets[0].until = 5;
+    let address = Sheet::of(&mut sheets, &gpu.device, &first, 0, 5).unwrap();
+    assert_eq!(Sheet::of(&mut sheets, &gpu.device, &first, 0, 5).unwrap(), address);
     drop(first);
     assert!(source.upgrade().is_none());
 
     let second = Arc::new(panel([0, 0], [8, 8], 2));
-    assert_ne!(Sheet::of(&mut sheets, &gpu.device, &second, 4).unwrap(), address);
+    assert_ne!(Sheet::of(&mut sheets, &gpu.device, &second, 4, 6).unwrap(), address);
     let third = Arc::new(panel([0, 0], [8, 8], 3));
-    assert_eq!(Sheet::of(&mut sheets, &gpu.device, &third, 5).unwrap(), address);
+    assert_eq!(Sheet::of(&mut sheets, &gpu.device, &third, 5, 6).unwrap(), address);
     assert_eq!(sheets.len(), 2);
 }
 

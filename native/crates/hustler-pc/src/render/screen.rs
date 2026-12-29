@@ -174,6 +174,11 @@ impl Screen {
         s.microseconds += began.elapsed().as_micros() as u64;
         slow::spent(On::Screen, began.elapsed());
         if let Err(why) = done {
+            // Air advances on execution, even if signaling fails. Undo only an unsubmitted list.
+            let sent = s.air.n;
+            for sheet in &mut s.sheets {
+                sheet.usage.cancel_after(sent);
+            }
             s.fsr.reset();
             framegen::missed();
             s.nr.discard();
@@ -403,7 +408,8 @@ impl State {
                     framegen::turn(&list, t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
                 for pane in &panes {
-                    let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
+                    let done = self.air.fence.GetCompletedValue();
+                    let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done, self.air.n + 1);
                     let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, chain.white));
                     if let Err(why) = laid { note(&mut self.whys, format!("a panel: {why}")); }
                 }
@@ -448,7 +454,6 @@ impl State {
                 passes.next_frame(&list);
             }
             self.air.fly(n, &self.queue)?;
-            self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
             if generated.is_some() {
                 let first = Instant::now();
                 chain.present(number)?;
@@ -680,8 +685,29 @@ struct Sheet {
     texels: usize,
     /// The upload owns the pixels. Keep only the panel's identity for repeat draws.
     has: Weak<Pane>,
-    /// The present that read it last ([`Air`]); [`u64::MAX`]: the one that is made now.
+    usage: SheetUse,
+}
+
+/// A new recording can read the same panel as an earlier, unfinished present.
+#[derive(Default)]
+struct SheetUse {
     until: u64,
+    previous: u64,
+}
+
+impl SheetUse {
+    fn record(&mut self, next: u64) {
+        if self.until != next {
+            self.previous = self.until;
+            self.until = next;
+        }
+    }
+
+    fn cancel_after(&mut self, sent: u64) {
+        if self.until > sent {
+            self.until = self.previous;
+        }
+    }
 }
 
 // SAFETY: `at` is the buffer's own memory, which anybody may write who has the sheet.
@@ -690,21 +716,23 @@ unsafe impl Send for Sheet {}
 impl Sheet {
     /// Where the card finds `pane`; the card is through with every present up to `done`. A sheet has a panel for as long as that is shown; then
     /// another gets it.
-    fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: u64) -> Result<u64, String> {
-        // (The card reads as many as the size says, whether they are there or not.)
-        if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
-            return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
-        }
+    fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: u64, next: u64) -> Result<u64, String> {
+        // Device removal does not prove completion.
+        let done = if done == u64::MAX { 0 } else { done };
         let i = match all.iter().position(|s| s.has.as_ptr() == Arc::as_ptr(pane)) {
             Some(i) => i,
             None => {
+                // (The card reads as many as the size says, whether they are there or not.)
+                if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
+                    return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
+                }
                 let texels = pane.texels.len();
-                let free = all.iter().position(|s| s.until <= done && s.texels >= texels);
+                let free = all.iter().position(|s| s.usage.until <= done && s.texels >= texels);
                 let i = match free {
                     Some(i) => i,
                     None => {
                         // (One that is too small is of no use any more.)
-                        all.retain(|s| s.until > done);
+                        all.retain(|s| s.usage.until > done);
                         all.push(Sheet::new(device, texels)?);
                         all.len() - 1
                     }
@@ -715,7 +743,7 @@ impl Sheet {
                 i
             }
         };
-        all[i].until = u64::MAX;
+        all[i].usage.record(next);
         // SAFETY: a plain question.
         Ok(unsafe { all[i].buffer.GetGPUVirtualAddress() })
     }
@@ -740,7 +768,7 @@ impl Sheet {
                 .map_err(err("memory for a panel"))?;
             let buffer = buffer.ok_or("no memory for a panel")?;
             buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)).map_err(err("memory for a panel"))?;
-            Ok(Sheet { buffer, at: at.cast(), texels, has: Weak::new(), until: 0 })
+            Ok(Sheet { buffer, at: at.cast(), texels, has: Weak::new(), usage: SheetUse::default() })
         }
     }
 }
