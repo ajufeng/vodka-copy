@@ -1488,6 +1488,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stretches_are_dealt_out_the_shortest_first_and_join_again() {
+        let mut s = Stretches::of(100);
+        assert_eq!((s.take(30), s.take(10), s.take(40), s.take(30)), (Some(0), Some(30), Some(40), None));
+        s.give(0, 30);
+        s.give(40, 40);
+        // 0..30, 40..100: the shortest that is long enough.
+        assert_eq!((s.longest, s.take(25), s.take(5)), (60, Some(0), Some(25)));
+        s.give(30, 10);
+        assert_eq!((s.longest, s.free.clone()), (70, BTreeMap::from([(30, 70)])));
+        s.give(25, 5);
+        s.give(0, 25);
+        assert_eq!((s.longest, s.free.clone()), (100, BTreeMap::from([(0, 100)])));
+        assert_eq!(s.take(100), Some(0));
+        assert_eq!((s.longest, s.take(1)), (0, None));
+    }
+
+    #[test]
     fn waiting_handles_destinations_and_kept_sources_are_never_ruled_out() {
         let mut earlier = Earlier::new(4096);
         assert!(!earlier.possible(0, 0, None));
@@ -1503,23 +1520,6 @@ mod tests {
             assert!(earlier.possible(u64::MAX, 0, Some(texture)));
         }
         assert!(!Earlier::new(4096).possible(7, 32, Some(64)));
-    }
-
-    #[test]
-    fn stretches_are_dealt_out_the_shortest_first_and_join_again() {
-        let mut s = Stretches::of(100);
-        assert_eq!((s.take(30), s.take(10), s.take(40), s.take(30)), (Some(0), Some(30), Some(40), None));
-        s.give(0, 30);
-        s.give(40, 40);
-        // 0..30, 40..100: the shortest that is long enough.
-        assert_eq!((s.longest, s.take(25), s.take(5)), (60, Some(0), Some(25)));
-        s.give(30, 10);
-        assert_eq!((s.longest, s.free.clone()), (70, BTreeMap::from([(30, 70)])));
-        s.give(25, 5);
-        s.give(0, 25);
-        assert_eq!((s.longest, s.free.clone()), (100, BTreeMap::from([(0, 100)])));
-        assert_eq!(s.take(100), Some(0));
-        assert_eq!((s.longest, s.take(1)), (0, None));
     }
 
     #[test]
