@@ -127,7 +127,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
-    let met = Arc::new(Met::new(pack));
+    // Collection writes the list but never starts the early compiler.
+    let early = soon::on() && !collect::only_collects();
+    let met = Arc::new(Met::new(pack, folder.is_some(), early));
     let made: &'static Device = Box::leak(Device::new(Parts {
         objects: Objects::new(lists.clone(), screen.clone(), base),
         writer: Writer::new(views.clone(), engine.views),
@@ -191,7 +193,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         };
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
-    if soon::on() && !collect::only_collects() {
+    if early {
         if soon::in_call() {
             tracing::info!("PC renderer: the engine's call that creates a pipeline during play lasts until it is compiled (LARP_PC_PIPELINES_IN_CALL)");
             let r = r.clone();
