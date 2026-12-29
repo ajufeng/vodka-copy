@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Distinguish AMD's staging copy from pictures given to other generators.
 // VODKA Continued, 2026-12-29. Release completed manual FSR frame generation references before list reuse.
 // VODKA Continued, 2026-12-28. Apply skuzadev's XeLL wait and recovery handling (0e53bc94) to Native.
 // VODKA Continued, 2026-12-28. Port Neural Rendering controls by amazedturnip via skuzadev to Sinkleberg's #445.
@@ -319,7 +320,8 @@ impl State {
         let by_hand = fsr && chain.amd.is_none();
         let wants_bare = fsr || (chain.intel.is_some() && generator.is_some()) || (dlss != 0 && over.is_some());
         let bare = if wants_bare && inputs.is_some() {
-            framegen::Bare::next(&mut self.bare, &self.device, size, format).map_err(|why| note(&mut self.whys, why)).ok()
+            let amd_copy = fsr && chain.amd.is_some();
+            framegen::Bare::next(&mut self.bare, &self.device, size, format, amd_copy).map_err(|why| note(&mut self.whys, why)).ok()
         } else {
             None
         };
@@ -421,7 +423,7 @@ impl State {
             };
             if let Some(amd) = &mut chain.amd {
                 let given = match (&inputs, &bare) {
-                    (Some(i), Some((t, _))) if fsr => Some((i, t)),
+                    (Some(i), Some((t, _))) if fsr => Some((i, t, self.bare.as_ref().is_some_and(framegen::Bare::single))),
                     _ => None,
                 };
                 amd.record(&self.device, &list, given, size, format, chain.white > 0.0);
