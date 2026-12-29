@@ -355,7 +355,7 @@ bool eval_rt_stochastic(
     bool gbufBit3, float3 V, float3 specN,
     float specRoughAdj, float roughCurve, float4 rtCurve)
 {
-    float ign = eval_ign(pCenter, (float)((frameIdx5504 & 7u) + 4u));
+    float ign = eval_ign(pCenter, (float)((frameIdx5504 + 4u) & 255u));
     float ndv = dot(V, specN);
     float2 sc = gbufBit3 ? rtCurve.xy : rtCurve.zw;
     float t1 = saturate(mad(ndv + specRoughAdj, sc.x, sc.y)) * roughCurve;

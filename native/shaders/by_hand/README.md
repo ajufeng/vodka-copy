@@ -46,7 +46,7 @@ of it. Other cards were not tried. These passes are 1712x960 (FSR Quality at 144
 | `71883e40620a567a` | reflections over time | 0.221 ms | 0.072 ms | 12 passes, 350 words, none by more than 4 % |
 | `940c2635dc1312f4` | the final gather, translucent tiles | 0.263 ms | 0.166 ms | 12 passes, 1861 words, 20 by more than 4 % |
 | `8cb27ccf2d50c606` | radiance of the probes, a tile at a time | 0.218 ms | 0.108 ms | 12 passes, 10 words |
-| `f0c91b4d2578f5bf` | material masks: normal, roughness, layer | 0.147 ms | 0.103 ms | 3 passes; the last step of the normal at 3 % of the points, another random choice of the layer at 0.3 % |
+| `f0c91b4d2578f5bf` | material masks: normal, roughness, layer | 0.147 ms | 0.103 ms | 3 passes; the normal at 3 % of the points, at 0.1 % by more than 4 % |
 | `488b12f581b37bfc` | the material mask of the last frame | 0.103 ms | 0.089 ms | 3 passes, 72 words |
 | `982f3cccd5c04294` | 8x8 tiles put together, 644x360 | 0.102 ms | 0.093 ms | 3 passes, 43352 words, 20521 by more than 4 %; the pack's own program without the checks below is exact at 0.097 ms and to be preferred |
 | `84cab312955c0693` | two grids of samples weighted by brightness | 0.070 ms | 0.050 ms | 3 passes, none |
@@ -67,7 +67,7 @@ At 2560x1440 (FSR at native resolution), one pass each of eight of them, downtow
 | `2dc364df5d3278b8` | 1.399 ms | 1.013 ms | 1075 words, 14 by more than 4 % |
 | `71883e40620a567a` | 1.188 ms | 0.387 ms | 265 words, none by more than 4 % |
 | `34fb51b8a0312e82` | 0.755 ms | 0.574 ms | 8201 words, 48 by more than 4 % |
-| `f0c91b4d2578f5bf` | 0.366 ms | 0.251 ms | the normal at 4 % of the points, at 0.2 % by more than 4 %; another random choice of the layer at 0.3 % |
+| `f0c91b4d2578f5bf` | 0.366 ms | 0.251 ms | the normal at 4 % of the points, at 0.2 % by more than 4 % |
 | `982f3cccd5c04294` | 0.346 ms | 0.327 ms | none |
 | `488b12f581b37bfc` | 0.221 ms | 0.206 ms | 21 words, 2 by more than 4 % |
 | `6529806404cec985` | 0.116 ms | 0.115 ms | 88 words, none by more than 4 % |
