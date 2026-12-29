@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Keep one CPU word per persistent table entry.
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Check piece extents without cloning the heap.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
@@ -90,6 +91,17 @@ pub(crate) const BYTES: u32 = 1 << 31;
 #[inline]
 pub(crate) fn short_word(short: u64) -> u32 {
     BYTES | (short / 16) as u32
+}
+
+/// The destination is locked by Places::making or still being initialized.
+/// Sample the lender once. A short address names both words in full.
+#[inline]
+fn changed_plain(previous: &AtomicU32, slot: u32, packed: u32) -> Option<u32> {
+    if previous.load(Relaxed) == packed {
+        return None;
+    }
+    previous.store(packed, Relaxed);
+    Some(if packed & BYTES != 0 { packed } else { slot })
 }
 
 /// The unsigned format with the layout of a 16-bit float or signed one.
@@ -470,8 +482,8 @@ pub(crate) struct Views {
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
     va_of: Box<[AtomicU64]>,
-    /// The words tables have for a persistent place, as they were written last: plain, and packed above.
-    told: Box<[AtomicU64]>,
+    /// The last packed table word. It uniquely determines the plain word.
+    told: Box<[AtomicU32]>,
     places: Places,
     shapes: Shapes,
     described: Samplers,
@@ -534,7 +546,7 @@ impl Views {
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
-            told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
+            told: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
@@ -691,9 +703,8 @@ impl Views {
     /// Writes the words with which tables name the view of persistent place `place`. (Whoever does so has [`Places::making`] of it.)
     fn tell(&self, place: u32) {
         let of = self.of(place);
-        let (plain, packed) = (self.word(of, false), self.word(of, true));
-        let both = u64::from(plain) | u64::from(packed) << 32;
-        if self.told[place as usize].swap(both, Relaxed) != both {
+        let packed = self.word(of, true);
+        if let Some(plain) = changed_plain(&self.told[place as usize], of, packed) {
             self.tables.put(place, plain);
             self.tables.put(place + TITLE, packed);
         }
@@ -1973,6 +1984,25 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn persistent_table_updates_keep_the_two_words_together() {
+        let last = AtomicU32::new(0);
+        assert_eq!(changed_plain(&last, 0, 0), None);
+        for slot in [1, TITLE - 1, SLOTS - 1, 0] {
+            for shift in 0..4 {
+                let packed = slot | shift << 28;
+                assert_eq!(changed_plain(&last, slot, packed), Some(slot));
+                assert_eq!(last.load(Relaxed), packed);
+                assert_eq!(changed_plain(&last, slot, packed), None);
+            }
+            for short in [short_word(0), short_word(48), BYTES | (3 << 28) | 7] {
+                assert_eq!(changed_plain(&last, slot, short), Some(short));
+                assert_eq!(changed_plain(&last, slot, short), None);
+            }
+        }
+        assert_eq!(changed_plain(&last, 0, 0), Some(0));
+    }
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
 
