@@ -260,6 +260,10 @@ pub(super) fn is_amd() -> bool {
     get().is_some_and(|card| card.amd)
 }
 
+pub(super) fn is_nvidia() -> bool {
+    get().is_some_and(|card| card.nvidia)
+}
+
 #[cfg(test)]
 pub(super) fn test_card(vendor: u32) -> Option<IDXGIAdapter1> {
     cards().ok()?.into_iter().find(|(_, desc)| desc.VendorId == vendor).map(|(card, _)| card)

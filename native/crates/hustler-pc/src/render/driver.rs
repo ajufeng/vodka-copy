@@ -29,6 +29,8 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetThreadTimes, OpenT
 use windows::core::Interface;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
+use super::card;
+use super::driver_profile::NVIDIA;
 use crate::d3d::err;
 
 const WAKE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wake.dxil"));
@@ -40,6 +42,9 @@ const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", 
 /// Only those. `IMPLICIT_D3D_CACHE_FOR_DRIVER` is Windows' file, which has the finished code ([`Place`]): with that switched off too nothing was ever
 /// finished on such a PC, though it was written down as finished, and every pipeline took 60 ms on average from disk instead of two to four (12-24).
 pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
+    if card::is_nvidia() && crate::render::prepare::only_compiles().is_none() && !windows_keeps_code_of(NVIDIA) {
+        return "stays on: Windows keeps no code of this card";
+    }
     let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
     // SAFETY: a plain call.
     match device.cast::<ID3D12Device9>().and_then(|d| unsafe { d.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE) }) {
@@ -166,6 +171,7 @@ const AMD: &str = r"AMD\DxcCache\";
 const AMD_PREFIX: &str = "amd-";
 /// So much memory has to be left for the game and everybody else.
 const FOR_THE_GAME: u64 = 12 << 30;
+const BULK_COMPILE: u32 = 8192;
 
 fn free_memory() -> u64 {
     // SAFETY: a plain question; the structure says how large it is.
@@ -388,6 +394,24 @@ fn of_program(name: &str) -> Option<&str> {
     name.strip_prefix(r"NVIDIA\DXCache\")?.strip_suffix(".nvph").is_some_and(number).then_some(name)
 }
 
+pub(super) fn windows_keeps_code_of(vendor: u32) -> bool {
+    local().is_some_and(|local| has_card_file(&local, vendor))
+}
+
+fn has_card_file(local: &Path, vendor: u32) -> bool {
+    let of_card = format!("_VEN_{vendor:04X}&");
+    let Ok(programs) = std::fs::read_dir(local.join(WINDOWS)) else { return false };
+    programs.flatten().filter_map(|program| std::fs::read_dir(program.path()).ok()).flat_map(|files| files.flatten()).any(|file| {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        name.ends_with(".dxcache") && name.contains(&of_card)
+    })
+}
+
+pub(super) fn forgets_what_compiling_left(nvidia: bool, windows_keeps: bool, compiled: u32) -> bool {
+    !nvidia || windows_keeps || compiled >= BULK_COMPILE
+}
+
 /// Deletes what the driver kept by itself for a program that compiled everything and has ended: `names` as [`files`] said them there. How many
 /// bytes that were.
 pub(super) fn forget(names: &[String]) -> u64 {
@@ -441,6 +465,34 @@ mod tests {
             assert!(local.join(name).exists(), "{name}");
         }
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn windows_keeps_code_of_a_card_only_where_it_has_a_file_of_it() {
+        let local = crate::render::compiled::tests::folder("keeps");
+        assert!(!has_card_file(&local, NVIDIA));
+        let file = |name: &str| {
+            let path = local.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, [7; 100]).unwrap();
+        };
+        file(r"D3DSCache\61e0fc577efe3f6\F4EB.dxcache");
+        file(r"D3DSCache\c20a976f3ebf293a\6F75_VEN_1002&DEV_164E.dxcache");
+        file(r"D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_10DE&DEV_2F04.dxcache-wal");
+        assert!(!has_card_file(&local, NVIDIA));
+        assert!(has_card_file(&local, 0x1002));
+        file(r"D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_10DE&DEV_2F04.dxcache");
+        assert!(has_card_file(&local, NVIDIA));
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn the_only_finished_code_outlives_a_check_but_not_a_bulk_compile() {
+        assert!(!forgets_what_compiling_left(true, false, 0));
+        assert!(!forgets_what_compiling_left(true, false, BULK_COMPILE - 1));
+        assert!(forgets_what_compiling_left(true, false, BULK_COMPILE));
+        assert!(forgets_what_compiling_left(true, true, 0));
+        assert!(forgets_what_compiling_left(false, false, 0));
     }
 
     #[test]
