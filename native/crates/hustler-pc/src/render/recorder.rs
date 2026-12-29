@@ -69,6 +69,7 @@ use super::views::{BLOCK, Blocks, DrawBuffer, Mapped, NULL, SYSTEM, TITLE, Views
 use crate::d3d::err;
 
 mod raw_capture;
+mod water;
 use crate::title::get;
 
 /// A piece of the tables' buffer a recorder writes words and constants to.
@@ -1496,6 +1497,8 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            // (The water's reflections at full size have a record of their own.)
+            let indirect = indirect.map(|address| self.water_record(pipe, made, address).unwrap_or(address));
             let list = commands(&self.open);
             self.tracker.emit(list);
             let began = slow::begins();
