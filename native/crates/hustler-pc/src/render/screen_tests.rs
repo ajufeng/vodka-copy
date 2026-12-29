@@ -191,6 +191,26 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
 }
 
 #[test]
+fn panel_uploads_release_the_source_and_wait_for_the_fence_before_reuse() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(gpu) = Gpu::get() else { return };
+    let mut sheets = Vec::new();
+    let first = Arc::new(panel([0, 0], [8, 8], 1));
+    let source = Arc::downgrade(&first);
+    let address = Sheet::of(&mut sheets, &gpu.device, &first, 0).unwrap();
+    assert_eq!(Sheet::of(&mut sheets, &gpu.device, &first, 0).unwrap(), address);
+    sheets[0].until = 5;
+    drop(first);
+    assert!(source.upgrade().is_none());
+
+    let second = Arc::new(panel([0, 0], [8, 8], 2));
+    assert_ne!(Sheet::of(&mut sheets, &gpu.device, &second, 4).unwrap(), address);
+    let third = Arc::new(panel([0, 0], [8, 8], 3));
+    assert_eq!(Sheet::of(&mut sheets, &gpu.device, &third, 5).unwrap(), address);
+    assert_eq!(sheets.len(), 2);
+}
+
+#[test]
 fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(gpu) = Gpu::get() else { return };

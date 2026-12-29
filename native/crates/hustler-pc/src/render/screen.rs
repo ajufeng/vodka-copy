@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -678,7 +678,8 @@ struct Sheet {
     /// Where it lies for the processor, and how many texels fit.
     at: *mut u32,
     texels: usize,
-    has: Arc<Pane>,
+    /// The upload owns the pixels. Keep only the panel's identity for repeat draws.
+    has: Weak<Pane>,
     /// The present that read it last ([`Air`]); [`u64::MAX`]: the one that is made now.
     until: u64,
 }
@@ -694,7 +695,7 @@ impl Sheet {
         if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
             return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
         }
-        let i = match all.iter().position(|s| Arc::ptr_eq(&s.has, pane)) {
+        let i = match all.iter().position(|s| s.has.as_ptr() == Arc::as_ptr(pane)) {
             Some(i) => i,
             None => {
                 let texels = pane.texels.len();
@@ -704,13 +705,13 @@ impl Sheet {
                     None => {
                         // (One that is too small is of no use any more.)
                         all.retain(|s| s.until > done);
-                        all.push(Sheet::new(device, texels, pane.clone())?);
+                        all.push(Sheet::new(device, texels)?);
                         all.len() - 1
                     }
                 };
                 // SAFETY: there is room for as many; nobody reads it now.
                 unsafe { std::ptr::copy_nonoverlapping(pane.texels.as_ptr(), all[i].at, texels) };
-                all[i].has = pane.clone();
+                all[i].has = Arc::downgrade(pane);
                 i
             }
         };
@@ -719,7 +720,7 @@ impl Sheet {
         Ok(unsafe { all[i].buffer.GetGPUVirtualAddress() })
     }
 
-    fn new(device: &ID3D12Device, texels: usize, has: Arc<Pane>) -> Result<Sheet, String> {
+    fn new(device: &ID3D12Device, texels: usize) -> Result<Sheet, String> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: 4 * texels.max(1) as u64,
@@ -739,7 +740,7 @@ impl Sheet {
                 .map_err(err("memory for a panel"))?;
             let buffer = buffer.ok_or("no memory for a panel")?;
             buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)).map_err(err("memory for a panel"))?;
-            Ok(Sheet { buffer, at: at.cast(), texels, has, until: 0 })
+            Ok(Sheet { buffer, at: at.cast(), texels, has: Weak::new(), until: 0 })
         }
     }
 }
