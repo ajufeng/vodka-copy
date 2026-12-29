@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Release completed manual FSR frame generation references before list reuse.
 // VODKA Continued, 2026-12-28. Apply skuzadev's XeLL wait and recovery handling (0e53bc94) to Native.
 // VODKA Continued, 2026-12-28. Port Neural Rendering controls by amazedturnip via skuzadev to Sinkleberg's #445.
 // VODKA Continued, 2026-12-28. Make Sinkleberg's Reflex Frame Warp (#452) switchable in Native F10.
@@ -808,6 +809,9 @@ impl Air {
         for flight in &mut self.all {
             if flight.until <= done {
                 flight.nr = None;
+                if !flight.open {
+                    flight.fsr = None;
+                }
             }
         }
         let oldest = (0..self.all.len()).min_by_key(|&i| self.all[i].until);
