@@ -1,7 +1,7 @@
-// VODKA Continued, 2026-12-29. Let hosted Native prepare its own render.pack without Legacy replacements.
 // VODKA Continued, 2026-12-28. Match skuza-oss's XeSS startup overrides (8c65543e) in Native.
 // VODKA Continued, 2026-12-28. Pass skuzadev's separate SR and RR choices (01a10509) to both Native play commands.
 // VODKA Continued, 2026-12-28. Forward the controller output choices to separate Native play.
+// VODKA Continued, 2026-12-29. Let hosted Native prepare its own render.pack without Legacy replacements.
 use super::*;
 
 pub(super) const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
