@@ -140,14 +140,16 @@ impl Book {
         let of = |e: std::io::Error| format!("{}: {e}", path.display());
         std::fs::create_dir_all(folder).map_err(of)?;
         let mut known = HashSet::new();
+        let names = |data: &[u8]| created::index(data, |p| name_of(p, false));
         for list in lists.iter().filter(|l| **l != path && l.exists()) {
-            known.extend(created::pipelines(list)?.iter().map(|p| name_of(p, false)));
+            let (all, _) = names(&created::read(list)?)?;
+            known.extend(all);
         }
         let mut pipelines = OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(of)?;
-        let have = std::fs::read(&path).map_err(of)?;
+        let have = created::read(&path)?;
         // (A list that is none, or the last of it cut short, is written over.)
-        let whole = created::list(&have).map_or(0, |(all, whole)| {
-            known.extend(all.iter().map(|p| name_of(p, false)));
+        let whole = names(&have).map_or(0, |(all, whole)| {
+            known.extend(all);
             whole
         });
         pipelines.set_len(whole as u64).and_then(|()| pipelines.seek(SeekFrom::End(0))).map_err(of)?;
@@ -215,6 +217,29 @@ mod tests {
         words.extend(hash.to_le_bytes());
         words.push(0);
         words.into()
+    }
+
+    #[test]
+    fn a_bad_list_leaves_none_of_its_names_behind() {
+        let folder = folder("bad-list");
+        std::fs::create_dir_all(&folder).unwrap();
+        let own = folder.join(PIPELINES);
+        let came = folder.join("came.pipelines");
+        let words = compute(42);
+        let mut list = created::TAG.to_vec();
+        list.extend((words.len() as u32).to_le_bytes());
+        list.extend(&*words);
+        list.extend(1u32.to_le_bytes());
+        list.push(1);
+        std::fs::write(&came, &list).unwrap();
+        std::fs::write(&own, &list).unwrap();
+        let why = Book::open(&folder, &[came]).err().unwrap();
+        assert!(why.starts_with("pipeline 1:"), "{why}");
+        assert_eq!(std::fs::read(&own).unwrap(), list);
+        let mut book = Book::open(&folder, &[]).unwrap();
+        assert!(book.pipeline(&words));
+        assert!(!book.pipeline(&words));
+        assert_eq!(created::pipelines(&own).unwrap()[0].compute, Some(42));
     }
 
     #[test]
