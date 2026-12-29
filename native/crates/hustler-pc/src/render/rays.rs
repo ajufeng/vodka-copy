@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::hash::Hasher;
 use std::ops::Not;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -62,6 +62,22 @@ const FLOATS_3: u32 = 6;
 pub(super) const SMALL_HEAD: u64 = 32;
 /// Words before a packed buffer's blocks, and the least it has behind them.
 pub(super) const PACKED_HEAD: u64 = 12;
+
+fn parse_force_opaque(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "true", "yes", "on"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+// Size queries, builds and updates must agree on geometry flags for the life of the process.
+fn force_opaque() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_force_opaque(std::env::var("LARP_RT_FORCE_OPAQUE").ok().as_deref());
+        if enabled {
+            tracing::info!("PC renderer: LARP_RT_FORCE_OPAQUE enabled, marking ray tracing triangles opaque");
+        }
+        enabled
+    })
+}
 
 /// What a structure is made of: the API's description of it, as the engine has written it.
 #[repr(C)]
@@ -205,8 +221,12 @@ impl Geometry {
 
     /// For the card: `places` are where it is moved to, its corners' numbers and its corners (or boxes), the way the card takes them.
     pub(super) fn for_card(&self, places: [u64; 3]) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        self.for_card_with_opacity(places, force_opaque())
+    }
+
+    fn for_card_with_opacity(&self, places: [u64; 3], opaque: bool) -> D3D12_RAYTRACING_GEOMETRY_DESC {
         let [transform, numbers_at, corners_at] = places;
-        let flags = D3D12_RAYTRACING_GEOMETRY_FLAGS((self.0[0] >> 32) as i32 & 3);
+        let mut flags = D3D12_RAYTRACING_GEOMETRY_FLAGS((self.0[0] >> 32) as i32 & 3);
         if !self.of_triangles() {
             let boxes = D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
                 AABBCount: self.0[1],
@@ -217,6 +237,9 @@ impl Geometry {
                 Flags: flags,
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { AABBs: boxes },
             };
+        }
+        if opaque {
+            flags |= D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
         }
         let (numbers, corners) = self.counts();
         let (of_numbers, of_corners) = self.formats();
@@ -489,6 +512,7 @@ impl Rays {
         let nothing = empty(device, &own, &queue, &structures, mapper)?;
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        force_opaque();
         Ok(Rays {
             device: own,
             nothing,
@@ -860,3 +884,52 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
 #[cfg(test)]
 #[path = "rays_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod opacity_tests {
+    use super::*;
+
+    #[test]
+    fn force_opaque_requires_an_explicit_opt_in() {
+        for value in ["1", "true", "yes", "on", "TrUe", "YES", " On "] {
+            assert!(parse_force_opaque(Some(value)));
+        }
+        for value in [None, Some("0"), Some("false"), Some(""), Some("off"), Some("2")] {
+            assert!(!parse_force_opaque(value));
+        }
+    }
+
+    #[test]
+    fn triangle_opacity_preserves_the_other_geometry_flag() {
+        for flags in 0..8u64 {
+            let mut triangles = tests::triangles([0, FLOATS_3], [0, 3], 0, ALIGN, 12);
+            triangles.0[0] = flags << 32;
+            let describe = |opaque| triangles.for_card_with_opacity([0, 0, ALIGN], opaque);
+            let stock = flags as i32 & 3;
+            assert_eq!(describe(false).Flags.0, stock);
+            assert_eq!(describe(true).Flags.0, stock | 1);
+        }
+    }
+
+    #[test]
+    fn prebuild_and_build_agree_on_triangle_opacity() {
+        let mut triangles = tests::triangles([0, FLOATS_3], [0, 3], 0, 2 * ALIGN, 12);
+        triangles.0[0] = 2 << 32;
+        let requested = parse_force_opaque(std::env::var("LARP_RT_FORCE_OPAQUE").ok().as_deref());
+        let build = triangles.for_card([0, 0, triangles.corners_at()]);
+        assert_eq!(build.Flags.0, if requested { 3 } else { 2 });
+        with_prebuild([triangles].into_iter(), |all| assert_eq!(all[0].Flags, build.Flags));
+    }
+
+    #[test]
+    fn force_opaque_leaves_boxes_alone() {
+        for flags in 0..4u64 {
+            let boxes = Geometry([1 | (flags << 32), 2, ALIGN, 24, 0, 0, 0]);
+            for opaque in [false, true] {
+                let desc = boxes.for_card_with_opacity([0, 0, ALIGN], opaque);
+                assert_eq!(desc.Type, D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS);
+                assert_eq!(desc.Flags.0, flags as i32);
+            }
+        }
+    }
+}
