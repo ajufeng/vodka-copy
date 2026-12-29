@@ -290,6 +290,20 @@ impl FaultStack {
         })
     }
 
+    /// Whether the title's own thread that ends a hung game caused this fault.
+    /// It calls another function for the write, and that one is not always at
+    /// the same address (#851), so its caller says more than the fault's site.
+    pub(super) fn title_watchdog(&self) -> bool {
+        let title = |frame: &String| {
+            let (module, offset) = frame.split_once("+0x")?;
+            let module = module.to_ascii_lowercase();
+            (module.starts_with("larp-image-") && module.ends_with(".dll"))
+                .then(|| u64::from_str_radix(offset, 16).ok())?
+        };
+        matches!(&self.frames[..], [site, caller, ..]
+            if title(site).is_some() && title(caller) == Some(0x2215c35))
+    }
+
     pub(super) fn rtss_dlss_fg(&self) -> bool {
         self.frames.windows(3).any(|frames| {
             frames
