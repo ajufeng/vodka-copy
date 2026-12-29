@@ -1,4 +1,6 @@
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
+// VODKA Continued, 2026-12-29. Keep unpooled texture reads at their requested size, as in Normal's #99.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2680913f08802b6197baf8ebafe19e75e0bd5109
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -54,7 +56,8 @@ const STAGED: usize = 256 << 20;
 /// Memory for reads that is kept for the next ones, in blocks of two to the power of so much and more.
 const BLOCKS: usize = 96 << 20;
 const LEAST: u32 = 12;
-const CLASSES: usize = 16;
+const CLASSES: usize = (BLOCKS.ilog2() - LEAST + 1) as usize;
+const LARGEST: usize = 1 << BLOCKS.ilog2();
 /// How long the processor waits for a texture it wants to look into.
 const LOOK: Duration = Duration::from_secs(2);
 /// So often somebody looks after the textures in the title's memory ([`Files::look_over`]), at so many bytes of it at the most.
@@ -129,25 +132,34 @@ struct Blocks(Mutex<([Vec<usize>; CLASSES], usize)>);
 /// One of them.
 struct Block {
     at: usize,
-    class: usize,
+    capacity: usize,
     blocks: Arc<Blocks>,
 }
 
 impl Blocks {
-    fn layout(class: usize) -> std::alloc::Layout {
-        std::alloc::Layout::from_size_align(1 << (LEAST as usize + class), 64).expect("a power of two")
+    fn capacity(bytes: usize) -> usize {
+        // Larger reads never fit the pool once rounded to a power of two.
+        if bytes > LARGEST { bytes } else { bytes.max(1 << LEAST).next_power_of_two() }
+    }
+
+    fn class(capacity: usize) -> Option<usize> {
+        (capacity <= LARGEST).then(|| (capacity.trailing_zeros() - LEAST) as usize)
+    }
+
+    fn layout(capacity: usize) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(capacity, 64).expect("a texture read")
     }
 
     fn take(self: &Arc<Self>, bytes: usize) -> Block {
-        let class = (bytes.next_power_of_two().trailing_zeros().max(LEAST) - LEAST) as usize;
-        let free = {
+        let capacity = Self::capacity(bytes);
+        let free = Self::class(capacity).and_then(|class| {
             let mut b = lock(&self.0);
-            let free = b.0.get_mut(class).and_then(Vec::pop);
-            b.1 -= if free.is_some() { Self::layout(class).size() } else { 0 };
-            free
-        };
+            let at = b.0[class].pop()?;
+            b.1 -= capacity;
+            Some(at)
+        });
         let at = free.unwrap_or_else(|| {
-            let layout = Self::layout(class);
+            let layout = Self::layout(capacity);
             // SAFETY: a layout of some size. (Noughts: nobody ever sees what somebody else left there.)
             let at = unsafe { std::alloc::alloc_zeroed(layout) };
             if at.is_null() {
@@ -155,23 +167,22 @@ impl Blocks {
             }
             at as usize
         });
-        Block { at, class, blocks: self.clone() }
+        Block { at, capacity, blocks: self.clone() }
     }
 }
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let bytes = Blocks::layout(self.class).size();
-        {
+        if let Some(class) = Blocks::class(self.capacity) {
             let mut b = lock(&self.blocks.0);
-            if self.class < CLASSES && b.1 + bytes <= BLOCKS {
-                b.0[self.class].push(self.at);
-                b.1 += bytes;
+            if b.1 + self.capacity <= BLOCKS {
+                b.0[class].push(self.at);
+                b.1 += self.capacity;
                 return;
             }
         }
         // SAFETY: a block of this layout nobody else has.
-        unsafe { std::alloc::dealloc(self.at as *mut u8, Blocks::layout(self.class)) };
+        unsafe { std::alloc::dealloc(self.at as *mut u8, Blocks::layout(self.capacity)) };
     }
 }
 

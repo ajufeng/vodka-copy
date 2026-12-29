@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Check pooled and unpooled texture read sizes.
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
@@ -787,6 +788,20 @@ fn landed_pieces_are_counted_once() {
         assert_eq!(l.bytes, all, "after {from}..{to}");
     }
     assert_eq!(l.pieces, BTreeMap::from([(0, 60)]));
+}
+
+#[test]
+fn large_texture_reads_skip_only_classes_the_pool_cannot_keep() {
+    assert_eq!(Blocks::capacity(0), 4096);
+    assert_eq!(Blocks::capacity(LARGEST - 1), LARGEST);
+    assert_eq!(Blocks::class(LARGEST), Some(CLASSES - 1));
+    for n in [LARGEST + 1, LARGEST + 4096, BLOCKS, BLOCKS + 1, 2 * LARGEST, 65535 << 12] {
+        let capacity = Blocks::capacity(n);
+        assert_eq!(capacity, n);
+        assert_eq!(Blocks::class(capacity), None);
+        assert_eq!(Blocks::layout(capacity).size(), n);
+        assert_eq!(Blocks::layout(capacity).align(), 64);
+    }
 }
 
 #[test]
