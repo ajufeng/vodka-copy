@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Check mixed short and wide page returns.
 use std::cell::{Cell, RefCell};
 
 use super::*;
@@ -264,6 +265,39 @@ fn retaken_blocks_do_not_split_the_next_release() {
     assert_eq!(gone, [(128, 64), (256, 128)]);
     assert!(kept.take(384, 65));
     assert_eq!(kept.pages, 0);
+}
+
+#[test]
+fn queued_ranges_keep_the_full_page_index_and_largest_block() {
+    let limit = 1 << 20;
+    let mut kept = Kept::new(3 * limit, 0);
+    for (page, pages) in [
+        (limit - 1, 1),
+        (0, 4095),
+        (0, 4096),
+        (limit, 1),
+        (limit + 3, 7),
+        (2 * limit, limit),
+    ] {
+        let mut gone = Vec::new();
+        kept.give(page, pages, |start, count| gone.push((start, count)));
+        assert_eq!(gone, [(page, pages)]);
+        assert!(kept.order.is_empty());
+    }
+}
+
+#[test]
+fn queued_ranges_keep_reused_pages_in_return_order() {
+    let high = 1 << 20;
+    let mut kept = Kept::new(high + 8, 4);
+    kept.give(high, 2, |_, _| panic!("within budget"));
+    assert!(kept.take(high, 2));
+    kept.give(0, 2, |_, _| panic!("within budget"));
+    kept.give(high, 2, |_, _| panic!("within budget"));
+    let mut gone = Vec::new();
+    kept.give(8, 3, |start, count| gone.push((start, count)));
+    assert_eq!(gone, [(high, 2), (0, 2)]);
+    assert_eq!(kept.pages, 3);
 }
 
 #[test]
