@@ -37,8 +37,9 @@
 //!
 //! For async compute each recording thread would have a second context, and
 //! the title can number twelve in all: the three that are left with eight
-//! threads are lent (`super::beside`; `LARP_PC_BESIDE=0` turns async compute
-//! off instead, by the title's own switch).
+//! threads are lent (`super::beside`; `LARP_PC_BESIDE=0`, or the launcher's
+//! `LARP_ASYNC_COMPUTE=0`, turns async compute off instead, by the title's own
+//! switch).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -241,6 +242,20 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_launchers_async_compute_switch_turns_dispatches_beside_the_drawing_off() {
+        let wanted = |own, launchers| super::super::beside::asked(&beside_kinds(own, launchers, 0x5c43), 0xffff);
+        for off in ["0", " 0 ", "off"] {
+            assert_eq!(wanted(None, Some(off)), None, "{off:?}");
+        }
+        for on in [None, Some("1"), Some("")] {
+            assert_eq!(wanted(None, on), Some(vec![0x5c43]), "{on:?}");
+        }
+        // The renderer's own switch says more, so it wins.
+        assert_eq!(wanted(Some("on"), Some("0")), Some(vec![0xffff]));
+        assert_eq!(wanted(Some("0"), None), None);
+    }
 
     #[test]
     fn clearing_reused_record_preserves_cached_cells() {
@@ -905,6 +920,16 @@ pub fn recording_threads(base: usize) {
     }
 }
 
+/// Which work goes beside the drawing: what `LARP_PC_BESIDE` says, else none if the launcher's
+/// Async compute is off (`LARP_ASYNC_COMPUTE=0`), else the kinds that made frames shorter.
+fn beside_kinds(own: Option<&str>, launchers: Option<&str>, good: u32) -> String {
+    match (own, launchers.map(str::trim)) {
+        (Some(own), _) => own.to_owned(),
+        (None, Some("0" | "off")) => "0".to_owned(),
+        _ => format!("{good:x}"),
+    }
+}
+
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
 /// its five threads.
 fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<(usize, String), String> {
@@ -1009,7 +1034,8 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    let kinds = std::env::var("LARP_PC_BESIDE").unwrap_or_else(|_| format!("{:x}", s.beside.good_kinds));
+    let [own, launchers] = ["LARP_PC_BESIDE", "LARP_ASYNC_COMPUTE"].map(|name| std::env::var(name).ok());
+    let kinds = beside_kinds(own.as_deref(), launchers.as_deref(), s.beside.good_kinds);
     let beside = match super::beside::asked(&kinds, s.beside.all_kinds) {
         None => Err("not wanted".to_string()),
         Some(may) => unsafe { super::beside::install(&s.beside, base, threads, may) },

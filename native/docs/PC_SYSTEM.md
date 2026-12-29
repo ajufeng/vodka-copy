@@ -205,7 +205,7 @@ Work without a kind of its own asks by 0x2, and is recorded by functions in tabl
 with the drawing; the log's line says how often. (At their own calls only. Jobs that draw ask the same for the marks they leave for such work, and one of them
 told "no" was a mark nobody left: the game stood still.)
 
-`LARP_PC_BESIDE=0` turns it off by the engine's own switch; then all dispatches stand in the lists that draw. `on` takes all kinds, a hexadecimal number
+`LARP_PC_BESIDE=0`, or the launcher's `LARP_ASYNC_COMPUTE=0`, turns it off by the engine's own switch; then all dispatches stand in the lists that draw. `on` takes all kinds, a hexadecimal number
 those; several with a `+` between them take turns, a stretch between two reports each (`LARP_PC_RENDER_EVERY=<frames>`). The log's line about recording says
 how long threads waited for a context, and the one about lists how many each queue ran.
 
