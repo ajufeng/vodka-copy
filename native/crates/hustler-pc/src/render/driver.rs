@@ -42,7 +42,7 @@ const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", 
 /// Only those. `IMPLICIT_D3D_CACHE_FOR_DRIVER` is Windows' file, which has the finished code ([`Place`]): with that switched off too nothing was ever
 /// finished on such a PC, though it was written down as finished, and every pipeline took 60 ms on average from disk instead of two to four (12-24).
 pub(super) fn without_its_own(device: &ID3D12Device) -> &'static str {
-    if card::is_nvidia() && crate::render::prepare::only_compiles().is_none() && !windows_keeps_code_of(NVIDIA) {
+    if card::is_nvidia() && !windows_keeps_code_of(NVIDIA) {
         return "stays on: Windows keeps no code of this card";
     }
     let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
@@ -172,6 +172,7 @@ const AMD_PREFIX: &str = "amd-";
 /// So much memory has to be left for the game and everybody else.
 const FOR_THE_GAME: u64 = 12 << 30;
 const BULK_COMPILE: u32 = 8192;
+const MOST_KEPT: u64 = 2 << 30;
 
 fn free_memory() -> u64 {
     // SAFETY: a plain question; the structure says how large it is.
@@ -408,8 +409,17 @@ fn has_card_file(local: &Path, vendor: u32) -> bool {
     })
 }
 
-pub(super) fn forgets_what_compiling_left(nvidia: bool, windows_keeps: bool, compiled: u32) -> bool {
-    !nvidia || windows_keeps || compiled >= BULK_COMPILE
+pub(super) fn forgets_what_compiling_left(nvidia: bool, windows_keeps: bool, compiled: u32, bytes: u64) -> bool {
+    !nvidia || windows_keeps || compiled >= BULK_COMPILE || bytes > MOST_KEPT
+}
+
+pub(super) fn kept_bytes(names: &[String]) -> u64 {
+    local().map_or(0, |local| kept_bytes_in(&local, names))
+}
+
+fn kept_bytes_in(local: &Path, names: &[String]) -> u64 {
+    let all: BTreeSet<&str> = names.iter().filter_map(|name| of_program(name)).collect();
+    all.into_iter().filter_map(|name| std::fs::metadata(local.join(name)).ok()).map(|file| file.len()).sum()
 }
 
 /// Deletes what the driver kept by itself for a program that compiled everything and has ended: `names` as [`files`] said them there. How many
@@ -488,11 +498,23 @@ mod tests {
 
     #[test]
     fn the_only_finished_code_outlives_a_check_but_not_a_bulk_compile() {
-        assert!(!forgets_what_compiling_left(true, false, 0));
-        assert!(!forgets_what_compiling_left(true, false, BULK_COMPILE - 1));
-        assert!(forgets_what_compiling_left(true, false, BULK_COMPILE));
-        assert!(forgets_what_compiling_left(true, true, 0));
-        assert!(forgets_what_compiling_left(false, false, 0));
+        assert!(!forgets_what_compiling_left(true, false, 0, 0));
+        assert!(!forgets_what_compiling_left(true, false, BULK_COMPILE - 1, MOST_KEPT));
+        assert!(forgets_what_compiling_left(true, false, BULK_COMPILE, 0));
+        assert!(forgets_what_compiling_left(true, false, 0, MOST_KEPT + 1));
+        assert!(forgets_what_compiling_left(true, true, 0, 0));
+        assert!(forgets_what_compiling_left(false, false, 0, 0));
+    }
+
+    #[test]
+    fn what_the_driver_kept_for_a_program_is_counted_once() {
+        let local = crate::render::compiled::tests::folder("counted");
+        let ours = r"NVIDIA\DXCache\0002a91ab3aa6b95.nvph";
+        std::fs::create_dir_all(local.join(r"NVIDIA\DXCache")).unwrap();
+        std::fs::write(local.join(ours), [7; 100]).unwrap();
+        let names = [ours, ours, r"NVIDIA\DXCache\settings.txt", r"NVIDIA\DXCache\ffff.nvph"].map(str::to_owned);
+        assert_eq!(kept_bytes_in(&local, &names), 100);
+        let _ = std::fs::remove_dir_all(&local);
     }
 
     #[test]

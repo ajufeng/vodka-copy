@@ -504,7 +504,8 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     };
     look(sheet.far());
     let names = sheet.names();
-    let forgets = driver::forgets_what_compiling_left(card::is_nvidia(), driver::windows_keeps_code_of(driver_profile::NVIDIA), sheet.far().made);
+    let windows_keeps = driver::windows_keeps_code_of(driver_profile::NVIDIA);
+    let forgets = driver::forgets_what_compiling_left(card::is_nvidia(), windows_keeps, sheet.far().made, driver::kept_bytes(&names));
     let freed = if forgets { driver::forget(&names) } else { 0 };
     if freed > 0 {
         tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
