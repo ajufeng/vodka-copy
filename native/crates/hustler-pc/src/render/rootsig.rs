@@ -362,6 +362,9 @@ pub(crate) mod tests {
                     _ => {
                         assert_eq!(p.Anonymous.DescriptorTable.NumDescriptorRanges, 1);
                         let r = *p.Anonymous.DescriptorTable.pDescriptorRanges;
+                        if r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && r.RegisterSpace == ADDRESS_SPACE && r.BaseShaderRegister == u32::from(FIRST_SYSTEM) {
+                            assert!(r.Flags.contains(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS));
+                        }
                         let kind = match r.RangeType { D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t..", D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u..", _ => "s.." };
                         Read { seen, kind, register: r.BaseShaderRegister, space: r.RegisterSpace, count: r.NumDescriptors }
                     }
