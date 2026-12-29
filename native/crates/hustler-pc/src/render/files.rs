@@ -1,6 +1,7 @@
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-29. Keep unpooled texture reads at their requested size, as in Normal's #99.
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2680913f08802b6197baf8ebafe19e75e0bd5109
+// VODKA Continued, 2026-12-29. Reserve one change for a streamed whole range.
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -433,6 +434,16 @@ impl Record {
             loaded: None,
             own: None,
         }
+    }
+
+    fn streamed(key: Key, layout: Option<Arc<Layout>>, range: &Range) -> Record {
+        let mut r = Self::new(key, layout, range.kind);
+        (r.cpu_read, r.shifted, r.content) = (range.cpu_read, range.shifted, range.content);
+        // A whole range opens once. The engine changes levels on in-place handles.
+        if range.kind == Kind::Whole {
+            r.changes.reserve_exact(1);
+        }
+        r
     }
 
     /// The slots that show it.
@@ -1492,8 +1503,7 @@ impl Files {
         }
         .fetch_add(1, Relaxed);
         let key = tiles::key(&range.desc);
-        let mut r = Record::new(key, self.layout(&key), range.kind);
-        (r.cpu_read, r.shifted, r.content) = (range.cpu_read, range.shifted, range.content);
+        let mut r = Record::streamed(key, self.layout(&key), range);
         let new = (range.first, r.mips().max(range.first));
         let mut books = self.books();
         self.open(&mut books.store, &mut r, range.first, new);

@@ -1,6 +1,7 @@
 // VODKA Continued, 2026-12-29. Check pooled and unpooled texture read sizes.
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
+// VODKA Continued, 2026-12-29. Check initial change capacity by texture kind.
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
 use std::sync::atomic::AtomicBool;
@@ -788,6 +789,20 @@ fn landed_pieces_are_counted_once() {
         assert_eq!(l.bytes, all, "after {from}..{to}");
     }
     assert_eq!(l.pieces, BTreeMap::from([(0, 60)]));
+}
+
+#[test]
+fn streamed_whole_handles_reserve_one_change() {
+    let key = described(3, 256, 256, 1, 5, 28);
+    let content = Some(Content { path: 8, index: 3 });
+    let mut range = Range { kind: Kind::Whole, desc: key, first: 2, cpu_read: true, shifted: true, content };
+    let r = Record::streamed(key, None, &range);
+    assert!(r.changes.is_empty() && r.cpu_read && r.shifted);
+    assert_eq!(r.content, content);
+    assert_eq!(r.changes.capacity(), 1);
+    range.kind = Kind::InPlace;
+    assert_eq!(Record::streamed(key, None, &range).changes.capacity(), 0);
+    assert_eq!(Record::new(key, None, Kind::Whole).changes.capacity(), 0);
 }
 
 #[test]
