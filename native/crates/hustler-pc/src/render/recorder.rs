@@ -1206,6 +1206,7 @@ impl Recorder {
                 let first = rec.ring_slots(super::rr::DESCRIPTORS);
                 given.guides = r.rr.convert(r, list, first, inputs, &color).inspect_err(|why| r.why(why)).ok();
             }
+            let converted = given.guides.as_ref().map(Arc::as_ptr);
             let raw_request = rr.filter(|_| crate::settings::raw_running());
             if let Some(request) = raw_request && let Some(guides) = given.guides.take() {
                 let first = rec.ring_slots(super::rr::raw::DESCRIPTORS);
@@ -1230,7 +1231,12 @@ impl Recorder {
             if let Some(flight) = &open.sharpen {
                 flight.record(list);
             }
+            // Raw already kept the base before replacing it with derived guides.
+            let retained = converted.is_some() && (raw_request.is_some() || given.guides.as_ref().map(Arc::as_ptr) == converted);
             open.retain_upscale((given.keep, given.copies, given.guides));
+            if retained {
+                r.rr.guides_retained();
+            }
             super::layouts::to_write(list, &output, false);
         };
         // SAFETY: the caller's.
