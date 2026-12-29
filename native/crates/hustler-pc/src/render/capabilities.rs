@@ -2,7 +2,7 @@
 // (ClemEsBot1, main 0d4c0d1e) and RX family detection (skuzadev, 164d9fa0).
 // Device feature queries can succeed on these cards despite startup crashes.
 pub(super) fn native_startup_limit(vendor: u32, description: &[u16]) -> Option<&'static str> {
-    (radeon_rx(vendor, description) == Some(b'6')).then_some("Native cannot start on Radeon RX 6000 cards yet. Use the Normal renderer.")
+    (radeon_rx(vendor, description) == Some(b'6')).then_some("Native cannot start on Radeon RX 6000 cards yet. Use the Legacy renderer.")
 }
 
 /// The first of the four digits behind "RX" in a Radeon card's name.
