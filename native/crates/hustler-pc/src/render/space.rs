@@ -8,6 +8,7 @@
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1206, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1206 at d0f91604ddd00414ad240f88d6b1d25c5a5cac57 and 1778afb573cc374e8098aec8e16032d9e3d7ea4f
+// VODKA Continued, 2026-12-29. Keep cached short addresses in 16-bit granule slots.
 //! The title's address space on the card (`docs/PC_RENDER.md`, "Memory").
 //!
 //! The engine keeps one kind of address for the processor and the graphics chip, does arithmetic on it and stores it in views, tables and
@@ -95,7 +96,7 @@ const TRIED: u64 = 3 << 30;
 const ROUND: u64 = 512 << 10;
 /// Frames after which no list reads what was let go any more.
 const FRAMES: u64 = 6;
-/// In [`Part::shown_at`]: nobody needs the title's own memory there (any more).
+/// In [`GranuleSlots::shown`]: nobody needs the title's own memory there (any more).
 const LOOSE: u16 = 1 << 15;
 /// Likewise: nobody but those who had an address alone ([`Wants::Always`]). A buffer of the card's may take the place of either.
 const NAMED: u16 = 1 << 14;
@@ -501,12 +502,17 @@ struct Part {
     granules: Box<[AtomicUsize]>,
     /// Whether the window before the granule's own has it too (in its second half: something that crosses the seam lies there).
     also_before: Box<[AtomicBool]>,
-    /// For each granule the block of the title's own memory that stands for it (its number and one, and [`LOOSE`] or [`NAMED`]; 0: none).
-    shown_at: Box<[AtomicU16]>,
+    slots: Box<[GranuleSlots]>,
     /// How often each granule was written, or got other memory.
     written: Box<[AtomicU32]>,
-    /// The second address of each granule for itself, as [`Second::of`] has it (its number and one; 0: none).
-    second: Box<[AtomicU32]>,
+}
+
+#[derive(Default)]
+struct GranuleSlots {
+    /// The block of the title's memory shown here (its number and one, and [`LOOSE`] or [`NAMED`]; 0: none).
+    shown: AtomicU16,
+    /// The granule's own second address, as [`Second::of`] has it (its number and one; 0: none).
+    second: AtomicU16,
 }
 
 /// A buffer over a block of the title's own memory.
@@ -673,6 +679,11 @@ impl Second {
         }
     }
 
+    /// Zero means uncached. Even the last slot plus one fits by the bound in `new`.
+    fn cached_slot(slot: u32) -> u16 {
+        u16::try_from(slot + 1).expect("a slot in the short reservation")
+    }
+
     fn permanent(&mut self, count: u64) -> Option<u32> {
         self.free.take(count.try_into().ok()?)
     }
@@ -765,9 +776,8 @@ impl Space {
                 in_earlier: (0..PER).map(|_| AtomicU8::new(0)).collect(),
                 granules: (0..PER).map(|_| AtomicUsize::new(0)).collect(),
                 also_before: (0..PER).map(|_| AtomicBool::new(false)).collect(),
-                shown_at: (0..PER).map(|_| AtomicU16::new(0)).collect(),
+                slots: (0..PER).map(|_| GranuleSlots::default()).collect(),
                 written: (0..PER).map(|_| AtomicU32::new(0)).collect(),
-                second: (0..PER).map(|_| AtomicU32::new(0)).collect(),
             })
         })
     }
@@ -818,10 +828,10 @@ impl Space {
         }
     }
 
-    /// See [`Part::shown_at`].
+    /// See [`GranuleSlots::shown`].
     #[inline]
     fn shown_at(&self, g: u64) -> u16 {
-        self.part(g / PER).map_or(0, |p| p.shown_at[(g % PER) as usize].load(Acquire))
+        self.part(g / PER).map_or(0, |p| p.slots[(g % PER) as usize].shown.load(Acquire))
     }
 
     /// The title's own memory is shown at an address, and no buffer that both use lies there: a buffer of the card's may, soon, and then it is other
@@ -1187,7 +1197,7 @@ impl Space {
     /// Writes down who needs a granule of the title's memory that is shown: [`LOOSE`], [`NAMED`], or nought for buffers that both use.
     fn needed(&self, g: u64, bits: u16) {
         // (Under the lock, as all that changes it.)
-        let at = &self.part_of(g / PER).shown_at[(g % PER) as usize];
+        let at = &self.part_of(g / PER).slots[(g % PER) as usize].shown;
         at.store(at.load(Relaxed) & BLOCK | bits, Release);
     }
 
@@ -1237,7 +1247,7 @@ impl Space {
                     0 => LOOSE,
                     before => before & !BLOCK,
                 };
-                self.part_of(g / PER).shown_at[(g % PER) as usize].store((n as u16 + 1) | loose, Release);
+                self.part_of(g / PER).slots[(g % PER) as usize].shown.store((n as u16 + 1) | loose, Release);
             }
         }
     }
@@ -1413,7 +1423,7 @@ impl Space {
                 self.set_also_before(g, false);
                 if let Some(second) = &mut b.second {
                     if let Some(p) = self.part(g / PER) {
-                        p.second[(g % PER) as usize].store(0, Release);
+                        p.slots[(g % PER) as usize].second.store(0, Release);
                     }
                     let gone = second.forget(g);
                     self.counts.second.fetch_sub(gone, Relaxed);
@@ -1620,7 +1630,7 @@ impl Space {
                 self.counts.instead.fetch_add(1, Relaxed);
             }
             self.set_granule(g, cpu);
-            self.part_of(g / PER).shown_at[(g % PER) as usize].store(0, Release);
+            self.part_of(g / PER).slots[(g % PER) as usize].shown.store(0, Release);
         }
         for g in over_seam {
             self.set_also_before(g, true);
@@ -1805,7 +1815,7 @@ impl Space {
         let first = address / GRANULE;
         let count = ((address + len.max(1) - 1) / GRANULE - first + 1) as u32;
         // Constants of a draw, nearly always: inside one granule that has its second address already.
-        let alone = if count == 1 { self.part(first / PER).map(|p| &p.second[(first % PER) as usize]) } else { None };
+        let alone = if count == 1 { self.part(first / PER).map(|p| &p.slots[(first % PER) as usize].second) } else { None };
         if let Some(n) = alone.map(|a| a.load(Acquire)).filter(|&n| n != 0) {
             return Some(self.second_from + u64::from(n - 1) * GRANULE + address % GRANULE);
         }
@@ -1816,7 +1826,7 @@ impl Space {
         let place = |n: u32| Some(from + u64::from(n) * GRANULE + address % GRANULE);
         let known = |n: u32| {
             if let Some(a) = alone {
-                a.store(n + 1, Release);
+                a.store(Second::cached_slot(n), Release);
             }
         };
         if let Some(&n) = second.of.get(&(first, count)) {
@@ -2242,7 +2252,7 @@ mod tests {
         assert_eq!(space.counts.second.load(Relaxed), 3);
         assert_eq!(space.known_bytes(places[0].0, 256), None);
         let again = bytes_of(9, 256);
-        assert_eq!(space.part(places[0].0 / STEP).unwrap().second[(places[0].0 % STEP / GRANULE) as usize].load(Relaxed), 0);
+        assert_eq!(space.part(places[0].0 / STEP).unwrap().slots[(places[0].0 % STEP / GRANULE) as usize].second.load(Relaxed), 0);
         let named = space.short(places[0].0, 256).expect("a short address");
         unsafe { space.write(places[0].0, again.as_ptr(), 256) }.expect("written");
         let (window, at) = space.place(named).expect("a window");
@@ -3215,6 +3225,19 @@ mod tests {
         assert_eq!(s.forget(14), 2);
         assert!(s.of.is_empty() && s.at.is_empty());
         assert_eq!(s.permanent(12), Some(0));
+    }
+
+    #[test]
+    fn short_ranges_cache_the_first_and_last_slots_without_using_zero() {
+        let count = u32::from(u16::MAX);
+        let mut s = Second::new(0, count);
+        assert_eq!(Second::cached_slot(s.name(10, 1).unwrap()), 1);
+        assert_eq!(s.permanent(u64::from(count - 2)), Some(1));
+        let last = s.name(11, 1).unwrap();
+        assert_eq!(Second::cached_slot(last), u16::MAX);
+        assert_eq!(s.name(12, 1), None);
+        assert_eq!(s.forget(11), 1);
+        assert_eq!(s.name(12, 1), Some(last));
     }
 
     #[test]
