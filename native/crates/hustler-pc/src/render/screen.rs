@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Resize the staging pool only after a successful AMD takeover.
 // VODKA Continued, 2026-12-29. Distinguish AMD's staging copy from pictures given to other generators.
 // VODKA Continued, 2026-12-29. Release completed manual FSR frame generation references before list reuse.
 // VODKA Continued, 2026-12-28. Apply skuzadev's XeLL wait and recovery handling (0e53bc94) to Native.
@@ -288,7 +289,11 @@ impl State {
             self.fsr.reset();
         }
         if self.chain.is_none() {
-            self.chain = Some(Chain::new(&self.device, &self.queue, window, size, format, owner)?);
+            let chain = Chain::new(&self.device, &self.queue, window, size, format, owner)?;
+            if chain.amd.is_some() && let Some(bare) = &mut self.bare {
+                bare.adopt_amd();
+            }
+            self.chain = Some(chain);
         }
         if !window::lives(window) {
             framegen::missed();

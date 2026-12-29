@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Release unused destinations when the FSR context cannot be created.
 // VODKA Continued, 2026-12-29. Retry missing destination textures when a single staging picture fits.
 //! AMD's own swap chain, which makes, paces and shows the pictures between two of the title's on threads of its own, so the next frame need not
 //! wait for them. After larp-gpu's fsrfg.rs (GPL-3.0). The present thread owns all SDK calls.
@@ -286,8 +287,10 @@ impl Running {
             }
             self.allocation_misses = 0;
             self.retry_in = 0;
-            self.hudless = pictures?;
-            self.context = Some(Arc::new(Context::new(device, key)?));
+            let pictures = pictures?;
+            let context = Arc::new(Context::new(device, key)?);
+            self.hudless = pictures;
+            self.context = Some(context);
         }
         let context = self.context.clone().ok_or("no context")?;
         let reset = self.paused || input.said.reset;

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Reuse one existing source after an exclusive AMD takeover.
 // VODKA Continued, 2026-12-29. Reuse one staging texture when only AMD's swap chain can use it.
 // VODKA Continued, 2026-12-28. Match skuza-oss's XeSS startup overrides (8c65543e) in Native.
 // VODKA Continued, 2026-12-28. Use Normal's seven F10 tabs, layout and controls in Native.
@@ -579,6 +580,16 @@ impl Bare {
     // Keep all slots when Intel could take over without a resize.
     fn slots(amd_copy: bool, intel: bool, streamline: bool) -> usize {
         if amd_copy && !intel && !streamline { 1 } else { SETS }
+    }
+
+    // The old owner has stopped. Keep the existing RTV heap and let
+    // each flight release its own reference when its list is reused.
+    pub(super) fn adopt_amd(&mut self) {
+        let slots = Self::slots(true, Xess::current().available(), streamline::ready());
+        if slots < self.all.len() {
+            self.all.truncate(slots);
+            self.next = 0;
+        }
     }
 
     pub(super) fn single(&self) -> bool {
