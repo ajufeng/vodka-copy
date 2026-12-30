@@ -13,7 +13,6 @@
 //! The call comes on a thread that records, the present on the one that feeds the queues, and the next frame is recorded meanwhile. So copies of
 //! depth and motion are made where the upscaler is called ([`copies`]), they travel with the list that recorded them ([`recorded`])
 //! until that goes to the card ([`went`]), and the present takes them ([`present`]). (As in larp-dilih 1.2.2, whose code much of this is: GPL-3.0.)
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -27,10 +26,10 @@ use crate::d3d::err;
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 /// What a picture without the interface is in between its uses.
 const BARE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-/// Copies taken in turn: Streamline reads a frame's after its present, in work of its own.
+/// Pictures without the interface and denoiser targets rotate through these slots.
 pub(super) const SETS: usize = 4;
-/// And so many presents nothing it was given goes.
-const KEPT: usize = 8;
+/// Copy pairs can stay with their presentation flights until the fence passes.
+const KEPT: usize = super::screen::IN_THE_AIR;
 
 fn held<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -627,13 +626,14 @@ impl Bare {
     }
 }
 
-type Given = Option<(Arc<Copies>, Option<ID3D12Resource>, Option<(ID3D12Resource, [u32; 2])>)>;
-static GIVEN: Mutex<VecDeque<Given>> = Mutex::new(VecDeque::new());
 static EARLIER: Mutex<Option<View>> = Mutex::new(None);
 
-/// Right before the present of the frame `number`: Streamline is given what there is of it. `bare`: its picture without the interface.
+/// Streamline records copies of the inputs on the open presentation list.
 /// Returns whether to ask Streamline for its counters after this present.
-pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Option<ID3D12Resource>, field: Option<(ID3D12Resource, [u32; 2])>, size: [u32; 2], buffers: u32) -> bool {
+pub(super) fn present(
+    number: u64, count: u32, inputs: Option<(&Inputs, &ID3D12GraphicsCommandList7)>,
+    bare: Option<&ID3D12Resource>, field: Option<&(ID3D12Resource, [u32; 2])>, size: [u32; 2], buffers: u32,
+) -> bool {
     if count == 0 {
         // Finish the resize pause or retry Off while the last accepted options
         // are still On, even if there is no new upscaler input.
@@ -648,9 +648,10 @@ pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Opt
         return false;
     }
     let mut earlier = held(&EARLIER);
-    let view = inputs.as_ref().and_then(Inputs::view);
+    let view = inputs.and_then(|(i, _)| i.view());
     let camera = view.as_ref().map(|view| for_streamline(view, earlier.as_ref().unwrap_or(view)));
-    let frame = inputs.as_ref().map(|i| streamline::Frame {
+    let frame = inputs.map(|(i, list)| streamline::Frame {
+        list,
         depth: &i.copies.depth,
         vectors: &i.copies.motion,
         render: i.said.render,
@@ -664,16 +665,11 @@ pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Opt
         depth_inverted: i.said.depth_inverted,
         vectors_jittered: i.said.motion_jittered,
         camera,
-        distortion: field.as_ref().map(|(resource, size)| (resource, *size)),
-        hudless: bare.as_ref().map(|t| (t, BARE_REST.0 as u32)),
+        distortion: field.map(|(resource, size)| (resource, *size)),
+        hudless: bare.map(|t| (t, BARE_REST.0 as u32)),
     });
     let generated = streamline::present(number, frame.as_ref(), size, buffers, count);
     *earlier = if generated { view } else { None };
-    let mut given = held(&GIVEN);
-    given.push_back(inputs.map(|i| (i.copies, bare, field)));
-    while given.len() > KEPT {
-        given.pop_front();
-    }
     true
 }
 
