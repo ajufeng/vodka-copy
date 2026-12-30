@@ -14,7 +14,7 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hasher;
 use std::ops::Not;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -277,6 +277,16 @@ struct Taken {
     beside: Option<(u64, u64)>,
 }
 
+/// Recent file registrations and releases, including the addresses before the entry was rewritten.
+struct FileEvent {
+    frame: u64,
+    what: &'static str,
+    record: usize,
+    source: u64,
+    original: u64,
+    to: u64,
+}
+
 /// Programs of ours that run for builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Program {
@@ -311,6 +321,8 @@ pub(crate) struct Counts {
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
+    missing_files: AtomicU64,
+    missing_builds: AtomicU64,
     /// Peak materials and new file structures since the last line.
     materials: AtomicU64,
     files_new: AtomicU64,
@@ -349,6 +361,7 @@ pub(crate) struct Rays {
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    files: Mutex<VecDeque<FileEvent>>,
     pub(super) counts: Counts,
 }
 
@@ -506,6 +519,7 @@ impl Rays {
             frame: AtomicU64::new(0),
             old: Mutex::default(),
             past: Mutex::default(),
+            files: Mutex::default(),
             counts: Counts::default(),
         })
     }
@@ -636,6 +650,35 @@ impl Rays {
         }
         // (A piece nobody told us of is the engine's own to give back.)
         !stretches.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
+    }
+
+    pub(super) fn file_event(&self, what: &'static str, record: usize, source: u64, original: u64, to: u64) {
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if files.len() == 1024 {
+            files.pop_front();
+        }
+        files.push_back(FileEvent { frame: self.frame.load(Relaxed), what, record, source, original, to });
+    }
+
+    /// Sample file and ordinary misses separately. Keep the original aggregate warning comparable across builds.
+    pub(super) fn missing(&self, to: u64, file: Option<usize>, top: bool, again: bool) {
+        let count = if file.is_some() { &self.counts.missing_files } else { &self.counts.missing_builds };
+        if count.fetch_add(1, Relaxed) >= 6 {
+            return;
+        }
+        let start = self.structures.va;
+        let reason = if to == 0 { "null" } else if self.holds(to) { "unregistered" } else { "outside" };
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let history: Vec<_> = files.iter().rev()
+            .filter(|e| e.to == to || Some(e.record) == file)
+            .take(4)
+            .map(|e| (e.frame, e.what, e.record, e.source, e.original, e.to))
+            .collect();
+        tracing::info!(
+            "PC renderer: missing ray destination {to:#x} ({reason}), frame {}, file record {file:x?}, top {top}, update {again}, \
+             reserved {start:#x}..{:#x}, recent (frame, event, record, source, original, destination) {history:x?}",
+            self.frame.load(Relaxed), start + SPAN
+        );
     }
 
     fn notes(&self, what: &'static str, at: u64, number: u64) {
@@ -790,7 +833,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; at most in a frame since the last line: \
+             {} sizes asked, {} taken, {} given back, {} without memory; missing ray destinations: {} file, {} other; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted",
             n(&c.built),
             n(&c.of_files),
@@ -811,6 +854,8 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
+            n(&c.missing_files),
+            n(&c.missing_builds),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),

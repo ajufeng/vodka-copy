@@ -119,7 +119,9 @@ extern "system" fn bytes_copied(to: usize, from: usize, bytes: usize) -> usize {
     if ours {
         // (The entry forgets where the first one was.)
         listening("a file's structure", |s| {
-            s.r.rays.given_back(from as u64, "copied away");
+            if s.r.rays.given_back(from as u64, "copied away") {
+                s.r.rays.file_event("copied away", 0, 0, 0, from as u64);
+            }
         });
     } else {
         // SAFETY: the engine's own copy.
@@ -148,14 +150,22 @@ impl State {
         let rays = &self.r.rays;
         // SAFETY: the caller's.
         unsafe {
-            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 || rays.holds(get(entry + 0x20)) {
+            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 {
                 return;
             }
             let record = get::<usize>(entry + 0x28);
+            let original = get(entry + 0x20);
+            if rays.holds(original) {
+                if rays.at(original).is_none() {
+                    rays.file_event("skipped", record, get(entry + 0x18), original, original);
+                }
+                return;
+            }
             if record == 0 {
                 self.r.why("a structure of a file without its geometry");
             }
             let at = if record == 0 { None } else { rays.take(rays.sizes_of(record + 0x28)[0]) };
+            rays.file_event("registered", record, get(entry + 0x18), original, at.unwrap_or(0));
             put(entry + 0x20, at.unwrap_or(0));
             if at.is_none() {
                 put(entry + 0x18, 0u64);
@@ -190,6 +200,7 @@ impl State {
             for one in (0..count as usize).map(|i| all + place::GONE * i) {
                 // (The engine gives back memory of its own itself; a file's belongs to the file.)
                 if get::<u32>(one) & 1 != 0 && self.r.rays.given_back(get(one + 0x10), "its file is gone") {
+                    self.r.rays.file_event("gone", 0, 0, 0, get(one + 0x10));
                     put(one + 0x10, 0u64);
                 }
             }

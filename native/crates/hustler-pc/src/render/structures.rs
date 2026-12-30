@@ -30,7 +30,8 @@ struct Job {
     again: bool,
     /// The engine's buffer that takes the size it can be made smaller to (0: none).
     size_to: usize,
-    of_file: bool,
+    /// Geometry record of a file being unpacked, used only as an identity.
+    file: Option<usize>,
 }
 
 /// One of our programs, with what it reads and writes.
@@ -110,7 +111,7 @@ impl Recorder {
             // SAFETY: the caller's.
             let (of, size_to) = unsafe { (get::<Inputs>(record + 0x28), get::<usize>(record + 0x20)) };
             let small = !again && of.kind != TOP && of.flags & ALLOW_COMPACTION != 0;
-            Job { of, to, again, size_to: if small { size_to } else { 0 }, of_file: false }
+            Job { of, to, again, size_to: if small { size_to } else { 0 }, file: None }
         };
         let jobs: Vec<Job> = records.iter().zip(to).enumerate().map(job).collect();
         // SAFETY: the caller's.
@@ -125,7 +126,7 @@ impl Recorder {
         let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
         // SAFETY: the caller's.
         let jobs: Vec<Job> =
-            known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
+            known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, file: Some(record) }).collect();
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
     }
@@ -153,7 +154,7 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -222,7 +223,7 @@ impl Recorder {
                         && room >= r.rays.least
                         && job.of.count != 0
                     {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, file: None });
                     }
                 }
             }
@@ -291,8 +292,11 @@ impl Recorder {
     unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job) -> Result<(), String> {
         let r = self.shared();
         let all = &r.rays;
-        let (room, before) = all.at(job.to).ok_or("a structure without memory of ours")?;
         let top = job.of.kind == TOP;
+        let (room, before) = all.at(job.to).ok_or_else(|| {
+            all.missing(job.to, job.file, top, job.again);
+            "a structure without memory of ours"
+        })?;
         // SAFETY: the caller's: geometry the engine has described.
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
@@ -409,7 +413,7 @@ impl Recorder {
         } else {
             if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
             c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
-            c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
+            c.of_files.fetch_add(u64::from(job.file.is_some()), Relaxed);
             c.triangles.fetch_add(triangles.into(), Relaxed);
         }
         Ok(())
