@@ -266,10 +266,25 @@ impl Built {
     }
 }
 
+/// A file entry carries its record between tables. The unpack call can also identify a copy by its packed source.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FileOwner {
+    pub record: usize,
+    pub source: u64,
+}
+
+impl FileOwner {
+    fn matches(self, other: Self) -> bool {
+        self.record == other.record || (self.source != 0 && self.source == other.source)
+    }
+}
+
 /// Memory of one structure.
 #[derive(Clone, Copy, Debug, Default)]
 struct Taken {
     len: u64,
+    /// The file's geometry record, independent of the table slot carrying the entry.
+    file: Option<FileOwner>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
     built: Option<Built>,
@@ -281,8 +296,7 @@ struct Taken {
 struct FileEvent {
     frame: u64,
     what: &'static str,
-    record: usize,
-    source: u64,
+    file: FileOwner,
     original: u64,
     to: u64,
 }
@@ -323,6 +337,7 @@ pub(crate) struct Counts {
     refused: AtomicU64,
     missing_files: AtomicU64,
     missing_builds: AtomicU64,
+    recovered: AtomicU64,
     /// Peak materials and new file structures since the last line.
     materials: AtomicU64,
     files_new: AtomicU64,
@@ -584,11 +599,15 @@ impl Rays {
 
     /// Memory for a structure: its address.
     pub(crate) fn take(&self, bytes: u64) -> Option<u64> {
+        self.take_for(bytes, None)
+    }
+
+    pub(super) fn take_for(&self, bytes: u64, file: Option<FileOwner>) -> Option<u64> {
         match self.structures.take(bytes) {
             Ok(at) => {
                 self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
-                self.taken().insert(at, Taken { len: bytes, ..Default::default() });
+                self.taken().insert(at, Taken { len: bytes, file, ..Default::default() });
                 Some(self.structures.va + at)
             }
             Err(_) => {
@@ -652,30 +671,42 @@ impl Rays {
         !stretches.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
     }
 
-    pub(super) fn file_event(&self, what: &'static str, record: usize, source: u64, original: u64, to: u64) {
+    pub(super) fn file_event(&self, what: &'static str, file: FileOwner, original: u64, to: u64) {
+        if to != 0 && self.holds(original) && self.counts.recovered.fetch_add(1, Relaxed) < 6 {
+            tracing::info!(
+                "PC renderer: reassigned ray destination {original:#x} to {to:#x}, {file:x?}, reserved {:#x}..{:#x}",
+                self.structures.va, self.structures.va + SPAN
+            );
+        }
         let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         if files.len() == 1024 {
             files.pop_front();
         }
-        files.push_back(FileEvent { frame: self.frame.load(Relaxed), what, record, source, original, to });
+        files.push_back(FileEvent { frame: self.frame.load(Relaxed), what, file, original, to });
     }
 
     /// Sample file and ordinary misses separately. Keep the original aggregate warning comparable across builds.
-    pub(super) fn missing(&self, to: u64, file: Option<usize>, top: bool, again: bool) {
+    pub(super) fn missing(&self, to: u64, file: Option<FileOwner>, top: bool, again: bool) {
         let count = if file.is_some() { &self.counts.missing_files } else { &self.counts.missing_builds };
         if count.fetch_add(1, Relaxed) >= 6 {
             return;
         }
         let start = self.structures.va;
-        let reason = if to == 0 { "null" } else if self.holds(to) { "unregistered" } else { "outside" };
+        let live = self.taken().get(&to.wrapping_sub(start)).map(|t| t.file);
+        let reason = match to {
+            0 => "null",
+            _ if !self.holds(to) => "outside",
+            _ if live.is_some() => "different owner",
+            _ => "unregistered",
+        };
         let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let history: Vec<_> = files.iter().rev()
-            .filter(|e| e.to == to || Some(e.record) == file)
+            .filter(|e| e.to == to || e.original == to || file.is_some_and(|f| f.matches(e.file)))
             .take(4)
-            .map(|e| (e.frame, e.what, e.record, e.source, e.original, e.to))
+            .map(|e| (e.frame, e.what, e.file.record, e.file.source, e.original, e.to))
             .collect();
         tracing::info!(
-            "PC renderer: missing ray destination {to:#x} ({reason}), frame {}, file record {file:x?}, top {top}, update {again}, \
+            "PC renderer: missing ray destination {to:#x} ({reason}), frame {}, requested {file:x?}, live {live:x?}, top {top}, update {again}, \
              reserved {start:#x}..{:#x}, recent (frame, event, record, source, original, destination) {history:x?}",
             self.frame.load(Relaxed), start + SPAN
         );
@@ -713,10 +744,17 @@ impl Rays {
 
     /// How much memory a structure's address has, and what was built there.
     pub(super) fn at(&self, address: u64) -> Option<(u64, Option<Built>)> {
+        self.at_for(address, None)
+    }
+
+    /// An unpack must still name the exact start allocated to this file's record.
+    pub(super) fn at_for(&self, address: u64, file: Option<FileOwner>) -> Option<(u64, Option<Built>)> {
         if !self.holds(address) {
             return None;
         }
-        self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+        self.taken().get(&(address - self.structures.va))
+            .filter(|t| file.is_none_or(|f| t.file.is_some_and(|owner| f.matches(owner))))
+            .map(|t| (t.len, t.built))
     }
 
     /// Where a view of the structure at `address` leads: there if one is built, else to one with nothing in it.
@@ -833,7 +871,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; missing ray destinations: {} file, {} other; at most in a frame since the last line: \
+             {} sizes asked, {} taken, {} given back, {} without memory; missing ray destinations: {} file, {} other; {} reassigned; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted",
             n(&c.built),
             n(&c.of_files),
@@ -856,6 +894,7 @@ impl Rays {
             n(&c.refused),
             n(&c.missing_files),
             n(&c.missing_builds),
+            n(&c.recovered),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),
