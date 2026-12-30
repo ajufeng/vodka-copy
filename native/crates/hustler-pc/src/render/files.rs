@@ -2,6 +2,7 @@
 // VODKA Continued, 2026-12-29. Keep unpooled texture reads at their requested size, as in Normal's #99.
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2680913f08802b6197baf8ebafe19e75e0bd5109
 // VODKA Continued, 2026-12-29. Reserve one change for a streamed whole range.
+// VODKA Continued, 2026-12-30. Keep only unfinished image slices and share the completed readback.
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -454,9 +455,9 @@ struct Record {
     /// The slots that show it: the slot's turn, and the view's words (`None`: all of the texture).
     slots: Map<u32, (u32, Option<[u32; 10]>)>,
     look_at: usize,
-    /// The finest level for the processor: its slices so far, and all of them.
-    plain: BTreeMap<u32, Vec<u8>>,
-    image: Option<CpuImage>,
+    /// The finest level for the processor. Only unfinished arrays need a map.
+    plain: Option<Box<BTreeMap<u32, Vec<u8>>>>,
+    image: Option<Arc<CpuImage>>,
     loaded: Option<Loading>,
     own: Option<Plain>,
 }
@@ -481,7 +482,7 @@ impl Record {
             came: 0,
             slots: Map::default(),
             look_at: 64,
-            plain: BTreeMap::new(),
+            plain: None,
             image: None,
             loaded: None,
             own: None,
@@ -496,6 +497,30 @@ impl Record {
             r.changes.reserve_exact(1);
         }
         r
+    }
+
+    fn keep_image(&mut self, layout: &Layout, mut slices: Vec<(u32, Vec<u8>)>) {
+        // Another read can finish while these rows are laid out.
+        if self.image.is_some() {
+            return;
+        }
+        let bytes = if tiles::slices(layout) == 1 {
+            slices.pop().expect("at least one slice").1
+        } else {
+            let parts = self.plain.get_or_insert_with(Box::default);
+            parts.extend(slices);
+            if parts.len() < tiles::slices(layout) as usize {
+                return;
+            }
+            let mut all = self.plain.take().expect("just filled").into_values();
+            let mut bytes = all.next().expect("at least one slice");
+            bytes.reserve_exact(bytes.len() * all.len());
+            for slice in all {
+                bytes.extend_from_slice(&slice);
+            }
+            bytes
+        };
+        self.image = Some(Arc::new(picture(layout, 0, bytes)));
     }
 
     /// The slots that show it.
@@ -968,7 +993,7 @@ impl Files {
             let mut books = self.books();
             let Some(r) = books.get(b.handle) else { return };
             let front = r.changes.front().map(|c| c.id);
-            let (cpu_read, shifted, kind, held) = (r.cpu_read, r.shifted, r.kind, r.latest.as_ref().map(|t| t.held));
+            let (cpu_read, shifted, kind, held) = (r.cpu_read && r.image.is_none(), r.shifted, r.kind, r.latest.as_ref().map(|t| t.held));
             let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
             c.since.get_or_insert_with(Instant::now);
             match (r.layout.clone(), c.tex.clone()) {
@@ -1006,10 +1031,8 @@ impl Files {
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         let mut books = self.books();
         let Some(r) = books.get(b.handle) else { return };
-        r.plain.extend(slices);
-        if plain && r.image.is_none() && r.plain.len() as u32 >= tiles::slices(&layout) {
-            let bytes: Vec<u8> = std::mem::take(&mut r.plain).into_values().flatten().collect();
-            r.image = Some(picture(&layout, 0, bytes));
+        if !slices.is_empty() {
+            r.keep_image(&layout, slices);
         }
         let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
         if let Some((upload, done)) = laid {
@@ -1543,7 +1566,7 @@ fn picture(l: &Layout, level: u32, bytes: Vec<u8>) -> CpuImage {
     let r = Rows::of(l, level, 1);
     let of = |n: u32| (n >> level).max(1);
     let depth = if tiles::volume(l) { of(l.desc.depth) } else { tiles::slices(l) };
-    CpuImage { bytes: bytes.into(), width: of(l.desc.width), height: of(l.desc.height), depth, row_bytes: r.row, rows: r.rows }
+    CpuImage { bytes, width: of(l.desc.width), height: of(l.desc.height), depth, row_bytes: r.row, rows: r.rows }
 }
 
 /// What the functions in place of the engine's streaming ask ([`super::handles`], which says what each is for).
@@ -1633,7 +1656,7 @@ impl Files {
         }
     }
 
-    pub(super) fn cpu_image(&self, handle: u64) -> Option<CpuImage> {
+    pub(super) fn cpu_image(&self, handle: u64) -> Option<Arc<CpuImage>> {
         self.books().get(handle)?.image.clone()
     }
 

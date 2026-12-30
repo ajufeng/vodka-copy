@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Check completed texture readback ownership.
 // VODKA Continued, 2026-12-29. Check pooled and unpooled texture read sizes.
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
@@ -789,6 +790,35 @@ fn landed_pieces_are_counted_once() {
         assert_eq!(l.bytes, all, "after {from}..{to}");
     }
     assert_eq!(l.pieces, BTreeMap::from([(0, 60)]));
+}
+
+#[test]
+fn readback_retains_only_the_first_complete_image() {
+    for slices in [1, 3] {
+        let key = described(3, 16, 16, slices, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let mut r = Record::new(key, None, Kind::InPlace);
+        let (tiled, mut pieces) = painted(&layout, 31);
+        let read = Read { bytes: &tiled, offset: 0, image: &layout, shift: 0 };
+        let expected: Vec<u8> = pieces.values().flatten().copied().collect();
+        for slice in (0..slices).rev() {
+            let bytes = plain_rows(&read, (0, slice)).unwrap();
+            r.keep_image(&layout, vec![(slice, bytes)]);
+            assert_eq!(r.image.is_some(), slice == 0);
+        }
+        let first = r.image.clone().unwrap();
+        assert_eq!(first.bytes, expected);
+        assert!(r.plain.is_none());
+
+        // A second read already had its rows when the first one finished.
+        let mut late = pieces.remove(&(0, 0)).unwrap();
+        late.fill(0);
+        r.keep_image(&layout, vec![(0, late)]);
+        assert!(r.plain.is_none());
+        assert!(Arc::ptr_eq(r.image.as_ref().unwrap(), &first));
+        drop(r);
+        assert_eq!(first.bytes, expected);
+    }
 }
 
 #[test]
