@@ -9,6 +9,8 @@
 //! So a worker looks on for a moment ([`Look`]) before it sleeps. It counts as awake meanwhile, so nobody wakes another one for what it will find.
 //! What follows is the engine's own again: it says that it sleeps, looks once more, and sleeps.
 //!
+//! With few processors ([`FEW`]) it does not: all of them are busy, and one that looks on keeps a thread with work from running.
+//!
 //! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
@@ -96,12 +98,21 @@ struct Look {
 
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
+/// With so many processors or fewer nobody looks on.
+const FEW: usize = 8;
+
+/// What holds if the variable does not say.
+fn usual(processors: usize) -> Look {
+    if processors <= FEW { Look { micros: 0, ..USUAL } } else { USUAL }
+}
 
 /// Default look-on policy when `LARP_PC_JOB_LOOK` is unset: allow all workers on >12 logical
 /// processors (avoiding shared-counter writes), and cap concurrent spinners on <=12T CPUs so
 /// spinning engine workers do not starve recording and driver threads.
 fn default_look(logical: usize) -> Look {
-    if logical <= 12 {
+    if logical <= FEW {
+        usual(logical)
+    } else if logical <= 12 {
         Look { micros: USUAL.micros, at_once: ((logical as u32) / 2).clamp(2, 6) }
     } else {
         USUAL
@@ -440,13 +451,14 @@ unsafe extern "system" fn wake(event: usize) -> i32 {
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let asked = std::env::var("LARP_PC_JOB_LOOK").ok();
+    let processors = crate::system::threads::effective_engine_threads();
     let looks = asked.as_deref().and_then(looks).unwrap_or_else(|| {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: LARP_PC_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
         }
-        vec![default_look(crate::system::threads::effective_engine_threads())]
+        vec![default_look(processors)]
     });
-    tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
+    tracing::info!("the engine: its workers look on before they sleep: {looks:?} ({processors} processors)");
     let _ = STATE.set(State::new(base, looks));
     for (call, ours, engines) in [(&ASKS, next as *const () as usize, &TAKE), (&SLEEPS, sleep as *const () as usize, &SLEEP), (&WAKES, wake as *const () as usize, &WAKE)] {
         engines.store(base + call.to, Release);
@@ -475,6 +487,16 @@ mod tests {
         assert_eq!(looks("50x4, 0,20x13"), Some(vec![look(50, 4), look(0, ALL), look(20, 13)]));
         for not in ["", "x4", "30x", "a", "30,", "1001", "1,2,3,4,5"] {
             assert_eq!(looks(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn nobody_looks_on_with_few_processors() {
+        for processors in [1, 4, 6, FEW] {
+            assert_eq!(usual(processors), Look { micros: 0, at_once: ALL }, "{processors}");
+        }
+        for processors in [FEW + 1, 12, 16, 32] {
+            assert_eq!(usual(processors), USUAL, "{processors}");
         }
     }
 
@@ -599,10 +621,10 @@ mod tests {
 
     #[test]
     fn default_look_caps_small_pools_and_woken_slots_are_cache_line_isolated() {
-        assert_eq!(default_look(1), Look { micros: 30, at_once: 2 });
-        assert_eq!(default_look(2), Look { micros: 30, at_once: 2 });
-        assert_eq!(default_look(4), Look { micros: 30, at_once: 2 });
-        assert_eq!(default_look(8), Look { micros: 30, at_once: 4 });
+        for few in [1, 2, 4, FEW] {
+            assert_eq!(default_look(few), usual(few));
+        }
+        assert_eq!(default_look(10), Look { micros: 30, at_once: 5 });
         assert_eq!(default_look(12), Look { micros: 30, at_once: 6 });
         assert_eq!(default_look(13), USUAL);
         assert_eq!(default_look(16), USUAL);
