@@ -2,6 +2,7 @@
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d400e8dd7a39c2ddb2f8676a94e706d290329264
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1192, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1192 at 483874ab00e6784d7c228a741975ae241c60a3ad
+// VODKA Continued, 2026-12-30. Retain ray build scratch through the lists that use it.
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
@@ -15,11 +16,53 @@ const TRIANGLES_A_THREAD: u32 = 2;
 
 /// Memory of the card's for what lies between the engine's data and a structure: unpacked triangles and corners, the builder's own notes, and
 /// the sizes structures can be made smaller to. What one build wrote there is of no use to the next.
-pub(super) struct Bench {
-    buffer: ID3D12Resource,
+pub(super) struct Bench<T = ID3D12Resource> {
+    buffer: T,
     va: u64,
     bytes: u64,
     used: u64,
+    // Only buffers used by this list. A later batch can outgrow the first one.
+    recorded: bool,
+    earlier: Vec<T>,
+}
+
+impl<T: Clone> Bench<T> {
+    fn new(buffer: T, va: u64, bytes: u64, before: Option<Self>) -> Self {
+        let mut earlier = Vec::new();
+        if let Some(old) = before {
+            earlier = old.earlier;
+            if old.recorded {
+                earlier.push(old.buffer);
+            }
+        }
+        Self { buffer, va, bytes, used: 0, recorded: false, earlier }
+    }
+
+    fn take_recorded(&mut self) -> Option<(T, Vec<T>)> {
+        let last = if std::mem::take(&mut self.recorded) { self.buffer.clone() } else { self.earlier.pop()? };
+        Some((last, std::mem::take(&mut self.earlier)))
+    }
+}
+
+impl Bench {
+    pub(super) fn retain(&mut self, open: &mut Open) {
+        let Some((last, mut earlier)) = self.take_recorded() else { return };
+        if !earlier.is_empty() {
+            earlier.push(last);
+            if open.assets.is_none() {
+                open.assets = Some(Assets::Benches(earlier));
+            } else {
+                open.retain(earlier);
+            }
+        } else if open.assets.is_none() {
+            // The common single buffer needs no allocation on the list.
+            open.assets = Some(Assets::Bench(last));
+        } else if let Some(Assets::Raw(_, scratch @ None)) = &mut open.assets {
+            *scratch = Some(last);
+        } else {
+            open.retain(last);
+        }
+    }
 }
 
 /// A structure the engine wants built.
@@ -71,6 +114,34 @@ impl Batch {
     fn conflicts(&self, to: u64, top: bool) -> bool {
         self.builds.first().is_some_and(|b| (b.of.kind == TOP) != top) || self.builds.iter().any(|b| b.to == to)
     }
+}
+
+#[test]
+fn build_lists_hold_each_scratch_buffer_until_release() {
+    let buffers = [Arc::new(32), Arc::new(64), Arc::new(128)];
+    let owners = || buffers.each_ref().map(Arc::strong_count);
+    let mut bench = Bench::new(buffers[0].clone(), 0, 32, None);
+    assert!(bench.take_recorded().is_none());
+    bench.recorded = true;
+    let first = bench.take_recorded().unwrap();
+    assert!(first.1.is_empty());
+    assert!(bench.take_recorded().is_none());
+    bench.recorded = true;
+    for buffer in &buffers[1..] {
+        bench = Bench::new(buffer.clone(), 0, **buffer, Some(bench));
+        bench.recorded = true;
+    }
+    let second = bench.take_recorded().unwrap();
+    assert_eq!(second.1.len(), 2);
+    assert!(bench.take_recorded().is_none());
+    assert_eq!(owners(), [3, 2, 3]);
+    drop(second);
+    assert_eq!(owners(), [2, 1, 2]);
+    drop(first);
+    assert_eq!(owners(), [1, 1, 2]);
+    bench = Bench::new(Arc::new(256), 0, 256, Some(bench));
+    assert!(bench.take_recorded().is_none());
+    assert_eq!(owners(), [1, 1, 1]);
 }
 
 #[test]
@@ -464,9 +535,7 @@ impl Recorder {
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
-                r.rays.no_longer(old.buffer);
-            }
+            self.bench = Some(Bench::new(buffer, va, bytes, self.bench.take()));
         }
         Ok(())
     }
@@ -475,6 +544,7 @@ impl Recorder {
     unsafe fn finish(&mut self, batch: &mut Batch) {
         let batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
+            b.recorded |= !batch.builds.is_empty();
             b.used = 0;
         }
         if batch.builds.is_empty() {

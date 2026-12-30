@@ -67,8 +67,6 @@ pub(crate) const SLOTS: u32 = 1_000_000;
 pub(crate) const BLOCK: u32 = 256;
 /// Bytes the arena's view shows.
 pub(crate) const ARENA_BYTES: u64 = 0x7fff_0000;
-/// Entries of the shift and stride lists.
-const LISTED: u32 = 1 << 21;
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
@@ -549,8 +547,9 @@ impl Views {
             plain: Heap::new(device, kind, SLOTS, false)?,
             samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
             texels: texels(device),
-            shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
-            strides: Mapped::new(device, u64::from(LISTED) * 4)?,
+            // The system table keeps buffer bounds checks. Reads beyond the heap still return zero.
+            shifts: Mapped::new(device, u64::from(SLOTS) * 4)?,
+            strides: Mapped::new(device, u64::from(SLOTS) * 4)?,
             tables,
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
@@ -698,6 +697,7 @@ impl Views {
     /// What programs and the recorder are told of the slot beside its view: the card's address of its bytes, the word with their short
     /// address, and its entries in the shift and stride lists.
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
+        assert!(slot < SLOTS);
         self.shifts.put(slot, shift);
         self.strides.put(slot, stride);
         let at = slot as usize;

@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-29. Reuse one existing source after an exclusive AMD takeover.
+// VODKA Continued, 2026-12-29. Reuse one staging texture when only AMD's swap chain can use it.
 // VODKA Continued, 2026-12-28. Match skuza-oss's XeSS startup overrides (8c65543e) in Native.
 // VODKA Continued, 2026-12-28. Use Normal's seven F10 tabs, layout and controls in Native.
 // VODKA Continued, 2026-12-28. Adapt Sanjxz's DLSS-G extent checks (626106f7) and pause on missing inputs.
@@ -575,16 +577,39 @@ pub(super) struct Bare {
 }
 
 impl Bare {
-    pub(super) fn next(there: &mut Option<Bare>, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE), String> {
-        if there.as_ref().is_none_or(|b| b.of != (size, format)) {
-            *there = Some(Bare::new(device, size, format)?);
+    // AMD copies the draw on the same direct list into its own asynchronous ring.
+    // Keep all slots when Intel could take over without a resize.
+    fn slots(amd_copy: bool, intel: bool, streamline: bool) -> usize {
+        if amd_copy && !intel && !streamline { 1 } else { SETS }
+    }
+
+    // The old owner has stopped. Keep the existing RTV heap and let
+    // each flight release its own reference when its list is reused.
+    pub(super) fn adopt_amd(&mut self) {
+        let slots = Self::slots(true, Xess::current().available(), streamline::ready());
+        if slots < self.all.len() {
+            self.all.truncate(slots);
+            self.next = 0;
+        }
+    }
+
+    pub(super) fn single(&self) -> bool {
+        self.all.len() == 1
+    }
+
+    pub(super) fn next(
+        there: &mut Option<Bare>, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, amd_copy: bool,
+    ) -> Result<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE), String> {
+        if there.as_ref().is_none_or(|b| b.of != (size, format) || (!amd_copy && b.all.len() < SETS)) {
+            let slots = Self::slots(amd_copy, Xess::current().available(), streamline::ready());
+            *there = Some(Bare::new(device, size, format, slots)?);
         }
         let b = there.as_mut().ok_or("just made")?;
         b.next = (b.next + 1) % b.all.len();
         Ok(b.all[b.next].clone())
     }
 
-    fn new(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<Bare, String> {
+    fn new(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, slots: usize) -> Result<Bare, String> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: size[0].into(),
@@ -596,7 +621,7 @@ impl Bare {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
-        let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: SETS as u32, ..Default::default() };
+        let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: slots as u32, ..Default::default() };
         // SAFETY: plain creations; as many views as the heap has room for.
         unsafe {
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&heap).map_err(err("views for frame generation"))?;
@@ -608,7 +633,7 @@ impl Bare {
                 device.CreateRenderTargetView(&made, None, at);
                 Ok::<_, String>((made, at))
             };
-            Ok(Bare { of: (size, format), all: (0..SETS).map(one).collect::<Result<_, _>>()?, _views: views, next: 0 })
+            Ok(Bare { of: (size, format), all: (0..slots).map(one).collect::<Result<_, _>>()?, _views: views, next: 0 })
         }
     }
 
@@ -988,6 +1013,16 @@ mod tests {
         assert!(!direct_request(1, 1, true, true));
         assert!(!direct_request(3, 1, true, false));
         assert!(direct_request(3, 1, false, true));
+    }
+
+    #[test]
+    fn only_an_exclusive_amd_copy_reuses_one_staging_picture() {
+        for intel in [false, true] {
+            for streamline in [false, true] {
+                assert_eq!(Bare::slots(false, intel, streamline), SETS);
+                assert_eq!(Bare::slots(true, intel, streamline), if intel || streamline { SETS } else { 1 });
+            }
+        }
     }
 
     #[test]

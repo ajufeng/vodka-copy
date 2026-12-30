@@ -1,3 +1,7 @@
+// VODKA Continued, 2026-12-30. Release title pictures when their presentation list retires.
+// VODKA Continued, 2026-12-29. Resize the staging pool only after a successful AMD takeover.
+// VODKA Continued, 2026-12-29. Distinguish AMD's staging copy from pictures given to other generators.
+// VODKA Continued, 2026-12-29. Release completed manual FSR frame generation references before list reuse.
 // VODKA Continued, 2026-12-28. Apply skuzadev's XeLL wait and recovery handling (0e53bc94) to Native.
 // VODKA Continued, 2026-12-28. Port Neural Rendering controls by amazedturnip via skuzadev to Sinkleberg's #445.
 // VODKA Continued, 2026-12-28. Make Sinkleberg's Reflex Frame Warp (#452) switchable in Native F10.
@@ -292,7 +296,11 @@ impl State {
             self.fsr.reset();
         }
         if self.chain.is_none() {
-            self.chain = Some(Chain::new(&self.device, &self.queue, window, size, format, owner)?);
+            let chain = Chain::new(&self.device, &self.queue, window, size, format, owner)?;
+            if chain.amd.is_some() && let Some(bare) = &mut self.bare {
+                bare.adopt_amd();
+            }
+            self.chain = Some(chain);
         }
         if !window::lives(window) {
             framegen::missed();
@@ -324,7 +332,8 @@ impl State {
         let by_hand = fsr && chain.amd.is_none();
         let wants_bare = fsr || (chain.intel.is_some() && generator.is_some()) || (dlss != 0 && over.is_some());
         let bare = if wants_bare && inputs.is_some() {
-            framegen::Bare::next(&mut self.bare, &self.device, size, format).map_err(|why| note(&mut self.whys, why)).ok()
+            let amd_copy = fsr && chain.amd.is_some();
+            framegen::Bare::next(&mut self.bare, &self.device, size, format, amd_copy).map_err(|why| note(&mut self.whys, why)).ok()
         } else {
             None
         };
@@ -442,7 +451,7 @@ impl State {
             };
             if let Some(amd) = &mut chain.amd {
                 let given = match (&inputs, &bare) {
-                    (Some(i), Some((t, _))) if fsr => Some((i, t)),
+                    (Some(i), Some((t, _))) if fsr => Some((i, t, self.bare.as_ref().is_some_and(framegen::Bare::single))),
                     _ => None,
                 };
                 amd.record(&self.device, &list, given, size, format, chain.white > 0.0);
@@ -916,6 +925,13 @@ impl Air {
         for flight in &mut self.all {
             if flight.until <= done {
                 flight.nr = None;
+                if !flight.open {
+                    flight.fsr = None;
+                    // A completed slot can outlive the title's texture retirement queue.
+                    if !flight.pictures.is_empty() {
+                        flight.pictures.clear();
+                    }
+                }
             }
         }
         let oldest = (0..self.all.len()).min_by_key(|&i| self.all[i].until);

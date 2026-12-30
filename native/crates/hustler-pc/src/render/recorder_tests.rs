@@ -21,6 +21,7 @@
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1191 at dfbda9677450976d766a3a41e59728d37e3bfb73
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1192, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1192 at 483874ab00e6784d7c228a741975ae241c60a3ad
+// VODKA Continued, 2026-12-30. Initialize retained assets in the recorder fixture.
 //! The recorder with a context a test makes up: the engine's memory by its offsets, stand-ins for its functions, small programs of the
 //! finished programs' kind, and the card to say what came of it.
 use std::collections::HashMap;
@@ -239,7 +240,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None })
         }
     }
     fn send(&self, open: Open, token: usize) {

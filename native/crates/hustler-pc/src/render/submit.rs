@@ -4,6 +4,7 @@
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Register waits with the fence lookup and guard late memory polling.
 // VODKA Continued, 2026-12-26. Reuse an outstanding fence notification across late-word timeouts.
+// VODKA Continued, 2026-12-30. Retain ray build scratch through the lists that use it.
 //! Our lists on the card's queues, in the engine's order (`docs/PC_RENDER.md`, "Submission").
 //!
 //! The engine takes lists, closes them, publishes them in batches, and a thread of its own gives those to its queues. It still does, but the
@@ -152,8 +153,8 @@ fn set(event: usize) -> bool {
 
 /// A list and the memory its commands are in.
 struct Pair {
-    // May own descriptors and pipelines referenced by this batch until the fence passes.
-    upscaler: Option<Arc<dyn Send + Sync>>,
+    // Keep the list's scratch buffers, descriptors and pipelines through its fence.
+    assets: Option<Assets>,
     scene: Option<Arc<super::framegen::Copies>>,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
@@ -322,15 +323,14 @@ impl Submission {
         for order in orders {
             match order {
                 Order::Run(mut open) => {
-                    let (upscaler, raw) = match open.upscaler.take() {
-                        Some(Assets::Upscale(held)) => (Some(held), None),
-                        Some(Assets::Raw(work)) => (None, Some(work)),
-                        None => (None, None),
+                    let (assets, raw) = match open.assets.take() {
+                        Some(Assets::Raw(work, bench)) => (bench.map(Assets::Bench), Some(work)),
+                        held => (held, None),
                     };
                     let kind = {
                         let pair = &mut lock(&self.pairs)[open.number];
                         pair.sent = true;
-                        pair.upscaler = upscaler;
+                        pair.assets = assets;
                         pair.kind
                     };
                     match open.list.cast::<ID3D12CommandList>() {
@@ -497,14 +497,14 @@ impl Submission {
     }
 
     fn give_back(&self, pair: usize) {
-        let (kind, upscaler) = {
+        let (kind, assets) = {
             let pair = &mut lock(&self.pairs)[pair];
             pair.scene = None;
             (pair.begun, pair.sent) = (false, false);
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
-            (pair.kind, pair.upscaler.take())
+            (pair.kind, pair.assets.take())
         };
-        drop(upscaler);
+        drop(assets);
         lock(&self.free[kind]).push(pair);
         *lock(&self.more.0) = true;
         self.more.1.notify_one();
@@ -620,7 +620,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None });
+            return Ok(Open { list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None });
         }
         let kind_of = self.command_types[kind];
         // SAFETY: plain creations.
@@ -630,8 +630,8 @@ impl Lists for Submission {
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
         let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { scene: None, upscaler: None, allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None })
+        pairs.push(Pair { scene: None, assets: None, allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
+        Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None })
     }
 
     fn send(&self, open: Open, token: usize) {

@@ -20,6 +20,7 @@
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1191 at dfbda9677450976d766a3a41e59728d37e3bfb73
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1192, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1192 at 483874ab00e6784d7c228a741975ae241c60a3ad
+// VODKA Continued, 2026-12-30. Retain ray build scratch through the lists that use it.
 //! What a context of the engine draws and dispatches, recorded into lists of ours (`docs/PC_RENDER.md`, "The recorder").
 //!
 //! One recorder for each context of the engine, used by the thread that has the context. At a draw it reads the state passes stored in the
@@ -150,7 +151,7 @@ fn take_entry(entries: &mut &[(u8, u32)], entry: u32) -> bool {
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
-    pub(super) upscaler: Option<Assets>,
+    pub(super) assets: Option<Assets>,
     pub(super) scene: Option<Box<super::framegen::Inputs>>,
     pub(crate) list: ID3D12GraphicsCommandList7,
     /// Whatever the lists' keeper wants to know it by.
@@ -168,24 +169,31 @@ pub(crate) struct Open {
 }
 
 pub(super) enum Assets {
-    Upscale(Arc<dyn Send + Sync>),
-    Raw(Box<raw::Flight>),
+    Shared(Arc<dyn Send + Sync>),
+    Bench(ID3D12Resource),
+    Benches(Vec<ID3D12Resource>),
+    Raw(Box<raw::Flight>, Option<ID3D12Resource>),
 }
 
 impl Open {
     fn raw(&mut self) -> &mut raw::Flight {
         // The dedicated upscale list attaches its ordinary references last.
-        let assets = self.upscaler.get_or_insert_with(|| Assets::Raw(Box::default()));
-        let Assets::Raw(work) = assets else { unreachable!("upscale list already sealed") };
+        let assets = self.assets.get_or_insert_with(|| Assets::Raw(Box::default(), None));
+        let Assets::Raw(work, _) = assets else { unreachable!("list already sealed") };
         work
     }
 
-    fn retain_upscale(&mut self, held: impl Send + Sync + 'static) {
-        if let Some(Assets::Raw(work)) = &mut self.upscaler {
-            work.keep.push(Box::new(held));
-        } else {
-            self.upscaler = Some(Assets::Upscale(Arc::new(held)));
-        }
+    fn retain(&mut self, held: impl Send + Sync + 'static) {
+        self.assets = Some(match self.assets.take() {
+            None => Assets::Shared(Arc::new(held)),
+            Some(Assets::Raw(mut work, bench)) => {
+                work.keep.push(Box::new(held));
+                Assets::Raw(work, bench)
+            }
+            Some(Assets::Shared(previous)) => Assets::Shared(Arc::new((previous, held))),
+            Some(Assets::Bench(previous)) => Assets::Shared(Arc::new((previous, held))),
+            Some(Assets::Benches(previous)) => Assets::Shared(Arc::new((previous, held))),
+        });
     }
 }
 
@@ -1091,6 +1099,9 @@ impl Recorder {
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
         let Some(mut open) = self.open.take() else { return };
+        if let Some(bench) = &mut self.bench {
+            bench.retain(&mut open);
+        }
         let r = self.shared();
         self.end_queries(&open.list);
         let read = self.tracker.leave();
@@ -1206,6 +1217,7 @@ impl Recorder {
                 let first = rec.ring_slots(super::rr::DESCRIPTORS);
                 given.guides = r.rr.convert(r, list, first, inputs, &color).inspect_err(|why| r.why(why)).ok();
             }
+            let converted = given.guides.as_ref().map(Arc::as_ptr);
             let raw_request = rr.filter(|_| crate::settings::raw_running());
             if let Some(request) = raw_request && let Some(guides) = given.guides.take() {
                 let first = rec.ring_slots(super::rr::raw::DESCRIPTORS);
@@ -1230,7 +1242,12 @@ impl Recorder {
             if let Some(flight) = &open.sharpen {
                 flight.record(list);
             }
-            open.retain_upscale((given.keep, given.copies, given.guides));
+            // Raw already kept the base before replacing it with derived guides.
+            let retained = converted.is_some() && (raw_request.is_some() || given.guides.as_ref().map(Arc::as_ptr) == converted);
+            open.retain((given.keep, given.copies, given.guides));
+            if retained {
+                r.rr.guides_retained();
+            }
             super::layouts::to_write(list, &output, false);
         };
         // SAFETY: the caller's.

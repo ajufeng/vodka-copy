@@ -1,6 +1,7 @@
 // VODKA Continued, 2026-12-26. Extend ClemEsBot1's instance guard to compacted structures.
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d400e8dd7a39c2ddb2f8676a94e706d290329264
 // VODKA Continued, 2026-12-26. Stage short ray tracing size queries without heap allocations.
+// VODKA Continued, 2026-12-30. Retain ray build scratch through the lists that use it.
 //! Structures rays are traced through (`docs/PC_RENDER.md`, "Structures").
 //!
 //! The engine describes geometry, asks how big a structure of it gets, takes memory for it, and has it built, updated and made smaller by the
@@ -346,7 +347,6 @@ pub(crate) struct Rays {
     /// A Radeon may never come back from rays into a structure with nothing in it, where the engine has one it has not built yet: such work is left out.
     pub(super) waits_for_built: bool,
     frame: AtomicU64,
-    old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -504,7 +504,6 @@ impl Rays {
             signature,
             programs,
             frame: AtomicU64::new(0),
-            old: Mutex::default(),
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -730,11 +729,6 @@ impl Rays {
         self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
     }
 
-    /// A buffer the lists recorded so far still use.
-    pub(super) fn no_longer(&self, buffer: ID3D12Resource) {
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
-    }
-
     /// How full the engine's own lists for rays were in a frame ([`Counts`]).
     pub(super) fn full(&self, materials: u64, files: [u64; 2], bytes: [u64; 2]) {
         let c = &self.counts;
@@ -749,7 +743,6 @@ impl Rays {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.structures.frame(now);
         self.pool.frame(now);
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
