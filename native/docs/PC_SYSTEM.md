@@ -564,8 +564,9 @@ nought at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says where ever
 ## Play preferences
 
 Play native and standalone `--launcher-config` use the saved VSync, mip bias, Resizable BAR and overlay theme.
-They also use the launcher's async compute and cinematic bar settings. Turning async compute off puts
-dispatches on direct queues and keeps their separate fences. Removing cinematic bars affects cutscenes and
+They also use the launcher's async compute and cinematic bar settings. Turning async compute off has the
+engine record its dispatches with the drawing (`LARP_PC_BESIDE` can still ask for them beside it), and puts
+what still goes to the four dispatch queues on direct queues with their separate fences. Removing cinematic bars affects cutscenes and
 the idle camera on the supported build. It leaves the window's aspect ratio alone. Both choices apply at launch.
 Full preparation warms learned pipelines unless lazy pipelines are enabled. Standalone `--warmup-learned`
 can also request that warmup explicitly. The active profile can override `LARP_ALLOW_TAA_OFF` and, on NVIDIA,
