@@ -14,18 +14,20 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::HashMap;
 use std::hash::Hasher;
 use std::ops::Not;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::core::{Interface, w};
 
-use super::fast::Sum;
+use super::fast::{Map, Sum};
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
 use super::views::Mapped;
@@ -330,7 +332,9 @@ pub(crate) struct Rays {
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
-    taken: Mutex<HashMap<u64, Taken>>,
+    taken: RwLock<Map<u64, Taken>>,
+    /// Bumped on every mutation to `taken` so per-recorder inline caches can validate lock-free.
+    generation: AtomicU64,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
@@ -499,7 +503,8 @@ impl Rays {
             structures,
             pool,
             places,
-            taken: Mutex::default(),
+            taken: RwLock::default(),
+            generation: AtomicU64::new(1),
             dealt: Mutex::default(),
             signature,
             programs,
@@ -524,8 +529,25 @@ impl Rays {
         &self.programs[which as usize]
     }
 
-    fn taken(&self) -> MutexGuard<'_, HashMap<u64, Taken>> {
-        self.taken.lock().unwrap_or_else(|e| e.into_inner())
+    fn taken_read(&self) -> RwLockReadGuard<'_, Map<u64, Taken>> {
+        self.taken.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn taken_write(&self) -> RwLockWriteGuard<'_, Map<u64, Taken>> {
+        self.taken.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Acquire)
+    }
+
+    /// Single-lookup query for both whether a structure is built and its `beside` pool offset.
+    pub(super) fn bound(&self, address: u64) -> Option<(bool, Option<u64>)> {
+        if !self.holds(address) {
+            return None;
+        }
+        self.taken_read().get(&(address - self.structures.va)).map(|t| (t.built.is_some(), t.beside.map(|(place, _)| place)))
     }
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
@@ -574,7 +596,11 @@ impl Rays {
             Ok(at) => {
                 self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
-                self.taken().insert(at, Taken { len: bytes, ..Default::default() });
+                {
+                    let mut taken = self.taken_write();
+                    taken.insert(at, Taken { len: bytes, ..Default::default() });
+                    self.generation.fetch_add(1, Release);
+                }
                 Some(self.structures.va + at)
             }
             Err(_) => {
@@ -603,7 +629,12 @@ impl Rays {
         }
         self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
-        let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+        let before = {
+            let mut taken = self.taken_write();
+            let before = taken.insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+            self.generation.fetch_add(1, Release);
+            before
+        };
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
@@ -621,7 +652,14 @@ impl Rays {
         self.notes(why, at, 0);
         let now = self.frame.load(Relaxed);
         // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
-        let gone = self.taken().remove(&at);
+        let gone = {
+            let mut taken = self.taken_write();
+            let gone = taken.remove(&at);
+            if gone.is_some() {
+                self.generation.fetch_add(1, Release);
+            }
+            gone
+        };
         if let Some(t) = gone {
             self.leaves(at, &t, now);
             return !t.dealt;
@@ -629,7 +667,14 @@ impl Rays {
         let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+            let left: Vec<_> = {
+                let mut taken = self.taken_write();
+                let left: Vec<_> = taken.extract_if(|a, _| (at..at + bytes).contains(a)).collect();
+                if !left.is_empty() {
+                    self.generation.fetch_add(1, Release);
+                }
+                left
+            };
             left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
             self.structures.leave_bare(at, bytes, now);
             return true;
@@ -673,7 +718,7 @@ impl Rays {
         if !self.holds(address) {
             return None;
         }
-        self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+        self.taken_read().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
     /// Where a view of the structure at `address` leads: there if one is built, else to one with nothing in it.
@@ -687,7 +732,7 @@ impl Rays {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
-        let mut taken = self.taken();
+        let mut taken = self.taken_write();
         let Some(t) = taken.get_mut(&at) else { return NOWHERE };
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
@@ -701,6 +746,7 @@ impl Rays {
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
         self.places.put((at / ALIGN) as u32, built.instance_place(place));
+        self.generation.fetch_add(1, Release);
         place.unwrap_or(NOWHERE)
     }
 
@@ -708,7 +754,7 @@ impl Rays {
     pub(super) fn made_small(&self, from: u64, to: u64) {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
-        let mut taken = self.taken();
+        let mut taken = self.taken_write();
         if !taken.contains_key(&to) {
             return;
         }
@@ -723,11 +769,13 @@ impl Rays {
         }
         let place = beside.map(|(place, _)| place as u32);
         self.places.put((to / ALIGN) as u32, compact.map_or(NOWHERE, |b| b.instance_place(place)));
+        self.generation.fetch_add(1, Release);
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
+    #[cfg(test)]
     pub(super) fn beside(&self, address: u64) -> Option<u64> {
-        self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
+        self.taken_read().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
     }
 
     /// A buffer the lists recorded so far still use.
@@ -759,7 +807,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.taken_read().iter().map(|(&at, &t)| (at, t)).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
@@ -780,7 +828,7 @@ impl Rays {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
-        for t in self.taken().values() {
+        for t in self.taken_read().values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
             built += u64::from(t.built.is_some());

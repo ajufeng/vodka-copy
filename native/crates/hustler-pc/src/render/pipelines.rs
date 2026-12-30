@@ -141,9 +141,13 @@ pub struct Made {
     went: AtomicBool,
 }
 
+/// Cache-line-padded atomic so hot read-mostly counters never false-share worker-written atomics.
+#[repr(align(64))]
+struct PaddedTurn(AtomicU32);
+
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
-struct State {
-    state: ID3D12PipelineState,
+pub(crate) struct State {
+    pub(crate) state: ID3D12PipelineState,
     used: OnceLock<()>,
     born: Instant,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
@@ -201,7 +205,7 @@ impl Made {
     }
 
     // Adapted from TrustNo1/Darner b34f30b1 (GPL-3.0-or-later).
-    fn there(&self) -> Option<&State> {
+    pub(crate) fn there(&self) -> Option<&State> {
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
         let now = || unsafe { self.state.load(Ordering::SeqCst).as_ref() };
         // A draw can see null while take checks for recent use. Wait for it to restore or retire the state.
@@ -217,7 +221,15 @@ impl Made {
     /// threads that set the same new state at the same moment have brought NVIDIA's driver down; it seems to finish a state when it is
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
-        let Some(State { state, used, sets, .. }) = self.there() else { return false };
+        let Some(state) = self.there() else { return false };
+        self.set_state(state, list);
+        true
+    }
+
+    /// Sets an already-loaded [`State`] without re-loading `self.state` (`SeqCst`).
+    #[inline]
+    pub(crate) fn set_state(&self, s: &State, list: &ID3D12GraphicsCommandList) {
+        let State { state, used, sets, .. } = s;
         let began = slow::begins();
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
         let set = || unsafe { list.SetPipelineState(state) };
@@ -233,7 +245,6 @@ impl Made {
             slow::is_over(began, || format!("to set {}", self.past()));
             sets.fetch_add(1, Ordering::Relaxed);
         }
-        true
     }
 
     /// The programs, and what became of the state so far.
@@ -340,11 +351,17 @@ impl Made {
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state
     /// then; [`Self::take`] takes the state first and looks here then. So one of them sees the other.)
-    fn want(&self, turn: u32) -> bool {
+    #[inline]
+    fn want_state(&self, turn: u32) -> Option<&State> {
         if self.last.load(Ordering::Relaxed) != turn {
             self.last.swap(turn, Ordering::SeqCst);
         }
-        self.there().is_some()
+        self.there()
+    }
+
+    #[cfg(test)]
+    fn want(&self, turn: u32) -> bool {
+        self.want_state(turn).is_some()
     }
 
     /// Takes the state away, unless a draw wanted it after turn `until`. It can be asked for again then.
@@ -370,7 +387,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -510,7 +527,7 @@ struct Shared {
     /// Those a draw waited [`LONG`] for.
     long: AtomicU64,
     /// Goes up with [`Pipelines::turn`]. Begins with 1.
-    turn: AtomicU32,
+    turn: PaddedTurn,
     /// Those that have a state.
     there: Mutex<Vec<Arc<Made>>>,
     /// States taken away, and when: lists begun before that may still have them.
@@ -642,7 +659,7 @@ impl Pipelines {
             activity: Activity::default(),
             said: AtomicBool::new(false),
             long: AtomicU64::new(0),
-            turn: AtomicU32::new(1),
+            turn: PaddedTurn(AtomicU32::new(1)),
             there: Mutex::default(),
             going: Mutex::default(),
             gone: AtomicU64::new(0),
@@ -813,8 +830,15 @@ impl Pipelines {
     }
 
     /// A draw is about to use the state of `made`: true if there is one, and then it stays for [`STAYS`] turns. If not, [`Self::get`] asks for it.
+    #[cfg(test)]
     pub(crate) fn want(&self, made: &Made) -> bool {
-        made.want(self.shared.turn.load(Ordering::Relaxed))
+        made.want(self.shared.turn.0.load(Ordering::Relaxed))
+    }
+
+    /// Like [`Self::want`], returning the loaded [`State`] so callers avoid extra `SeqCst` loads.
+    #[inline]
+    pub(crate) fn want_state<'a>(&self, made: &'a Made) -> Option<&'a State> {
+        made.want_state(self.shared.turn.0.load(Ordering::Relaxed))
     }
 
     /// A turn is over (a second or so). When there are too many states, those nobody wanted for longest are taken away; and those taken away
@@ -826,7 +850,7 @@ impl Pipelines {
         /// So many at a time: this goes on beside the game.
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
-        let now = s.turn.fetch_add(1, Ordering::SeqCst) + 1;
+        let now = s.turn.0.fetch_add(1, Ordering::SeqCst) + 1;
         let free: Vec<_> = {
             let mut going = lock(&s.going);
             let count = going.iter().take_while(|(when, _)| through(*when)).count();
@@ -1576,7 +1600,7 @@ pub(crate) mod tests {
     #[test]
     fn background_promotion_counts_a_worker_failure_once_before_another_request() {
         let new = || {
-            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false });
             Made::new(plan, None, Rectangles::No, None, NAMELESS)
         };
         let (asked, failed) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -2031,7 +2055,7 @@ pub(crate) mod tests {
     /// Without a card: only who makes it, and how.
     #[test]
     fn a_draw_that_waits_hurries_the_thread_that_makes_it() {
-        let plan = || Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+        let plan = || Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false });
         let made = || Arc::new(Made::new(plan(), None, Rectangles::No, None, NAMELESS));
         // SAFETY: this thread's own.
         let mine = || unsafe { GetThreadPriority(GetCurrentThread()) };
@@ -2090,7 +2114,7 @@ pub(crate) mod tests {
         let mut took = [Vec::new(), Vec::new()];
         for n in 0..20 {
             let hurried = n % 2 == 1;
-            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false });
             let made = Arc::new(Made::new(plan, None, Rectangles::No, None, NAMELESS));
             made.asked.store(AHEAD, Ordering::Release);
             let (begun, is_begun) = std::sync::mpsc::channel();

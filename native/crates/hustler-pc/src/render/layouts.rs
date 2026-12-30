@@ -358,6 +358,8 @@ pub(super) fn clear_scratch<T>(items: &mut Vec<T>) {
 pub(crate) struct Tracker {
     states: Map<u32, State>,
     bound: Vec<Bound>,
+    /// Generation of the last `bind_gen` slice that was settled.
+    bound_gen: u64,
     /// The bound targets are in their layouts.
     settled: bool,
     pending: Pending,
@@ -442,6 +444,16 @@ impl Tracker {
         self.ran && !self.memory
     }
 
+    /// Fast path when caller tracks a monotonic generation for `targets`.
+    #[inline]
+    pub(crate) fn bind_gen(&mut self, generation: u64, targets: &[Bound]) {
+        if self.settled && generation != 0 && self.bound_gen == generation {
+            return;
+        }
+        self.bind(targets);
+        self.bound_gen = generation;
+    }
+
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
     pub(crate) fn bind(&mut self, targets: &[Bound]) {
         let same = self.bound.len() == targets.len()
@@ -456,6 +468,7 @@ impl Tracker {
                 self.back(b);
             }
             self.bound = targets.to_vec();
+            self.bound_gen = 0;
         }
         for b in targets {
             self.entry(&b.tex);
@@ -471,6 +484,7 @@ impl Tracker {
         for b in std::mem::take(&mut self.bound) {
             self.back(&b);
         }
+        self.bound_gen = 0;
         self.settled = false;
     }
 
@@ -530,6 +544,7 @@ impl Tracker {
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
         let written = self.written();
         self.bound.clear();
+        self.bound_gen = 0;
         self.settled = false;
         self.memory = true;
         let mut pending = self.pending.disjoint();
@@ -1124,5 +1139,34 @@ mod tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn bind_gen_skips_when_settled_and_rebinds_after_invalidation() {
+        let mut t = Tracker::default();
+        t.enter();
+        // Empty target slice settles and caches generation 7.
+        t.bind_gen(7, &[]);
+        assert!(t.settled);
+        assert_eq!(t.bound_gen, 7);
+        // Same generation hits the fast path without clearing bound_gen.
+        t.bind_gen(7, &[]);
+        assert!(t.settled);
+        assert_eq!(t.bound_gen, 7);
+        // Generation 0 always bypasses the fast path.
+        t.bind_gen(0, &[]);
+        assert_eq!(t.bound_gen, 0);
+        // Enter resets settled so the next bind_gen re-runs bind().
+        t.bind_gen(9, &[]);
+        assert_eq!(t.bound_gen, 9);
+        t.enter();
+        assert!(!t.settled);
+        t.bind_gen(9, &[]);
+        assert!(t.settled);
+        assert_eq!(t.bound_gen, 9);
+        // Leave resets both settled and bound_gen.
+        let _ = t.leave();
+        assert!(!t.settled);
+        assert_eq!(t.bound_gen, 0);
     }
 }
