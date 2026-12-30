@@ -2,7 +2,8 @@
 
 Compute and mesh programs that run in the place of the pack's own on Radeon RX 9000 cards. The finished ones stand in `crates/hustler-pc/shaders/by_hand`
 and are part of the program (`render/by_hand.rs`); the pack is not changed, so nobody's has to be made again. Each runs only where the pack binds what it
-was written for. `LARP_NATIVE_BY_HAND=0` turns them off, `=1` tries them on another card.
+was written for. `LARP_NATIVE_BY_HAND=0` turns them off, `=1` tries them on another card. A program that asks for waves of a width
+the card does not have is left out, and if the driver refuses one, the pack's own runs. They are compiled ahead of play like all others.
 
 Nearly all of the work written by hand is that of **recompdev/Tequila** (`shaders/native`, commit 2f7e0130, GPL-3.0). Changed here:
 

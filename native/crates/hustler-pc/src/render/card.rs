@@ -299,13 +299,13 @@ fn pinned_amd<T>(cards: Vec<(T, DXGI_ADAPTER_DESC1)>, requested: &str) -> Option
     })
 }
 
-pub(super) fn amd_before_device() -> Option<(Vec<u8>, LUID)> {
+pub(super) fn amd_before_device() -> Option<(Vec<u8>, LUID, bool)> {
     let requested = std::env::var("VODKA_NATIVE_ADAPTER").ok()?;
     let (card, said) = pinned_amd(cards().ok()?, &requested)?;
     // SAFETY: a DXGI query on the selected adapter. No device has been created.
     let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()?;
     let words = [said.VendorId, said.DeviceId, said.SubSysId, said.Revision].map(u32::to_le_bytes).concat();
-    Some(([&words[..], &driver.to_le_bytes()].concat(), said.AdapterLuid))
+    Some(([&words[..], &driver.to_le_bytes()].concat(), said.AdapterLuid, is_radeon_rx_9000(said.VendorId, &said.Description)))
 }
 
 /// What is to watch over the device has to be there before it: the debug layer (`LARP_D3D12_DEBUG`) and the record of what the card was at when

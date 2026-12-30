@@ -1220,6 +1220,16 @@ impl Programs {
         Ok(Self { smooth: false, first: shader(stage, hash)?, pixel })
     }
 
+    /// Both startup compilation and live creation retry with the original code
+    /// and recompute its cache key if an embedded replacement is rejected.
+    fn with_code<T, E: From<String>>(&self, pack: &Pack, mut build: impl FnMut(&[u8], Option<&[u8]>) -> Result<T, E>) -> Result<T, E> {
+        let (first, pixel) = self.code(pack)?;
+        match &first {
+            Taken::Of(code) => pack.with_fallback(self.first.hash, self.first.stage, code, |bytes| build(bytes, pixel.as_deref())),
+            _ => build(&first, pixel.as_deref()),
+        }
+    }
+
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
     fn code(&self, pack: &Pack) -> Result<(Taken, Option<Taken>), String> {
         let first = &self.first;
@@ -1289,18 +1299,17 @@ struct Recipe {
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
-        let make = || {
-            let (first, pixel) = self.programs.code(pack)?;
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
-            let name = self.name_with(&first, pixel.as_deref());
+        let make = || self.programs.with_code(pack, |first, pixel| {
+            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, first, pixel, None)?, false)) };
+            let name = self.name_with(first, pixel);
             if let Some(blob) = compiled.get(name) {
-                if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
+                if let Ok(state) = self.make_of(device, first, pixel, Some(&blob)) {
                     return Ok((state, true));
                 }
                 compiled.refused();
             }
-            Ok((self.compile(device, &first, pixel.as_deref(), compiled, name)?, false))
-        };
+            Ok((self.compile(device, first, pixel, compiled, name)?, false))
+        });
         make().map_err(|why: String| format!("{}: {why}", self.programs))
     }
 
@@ -1316,21 +1325,20 @@ impl Recipe {
 
     /// Has the driver do what is missing. `Ok(false)`: nothing was.
     fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, Refused> {
-        let keep = || {
-            let (first, pixel) = self.programs.code(pack)?;
-            let name = self.name_with(&first, pixel.as_deref());
+        let keep = || self.programs.with_code(pack, |first, pixel| {
+            let name = self.name_with(first, pixel);
             let missing = self.missing(name, compiled, finished);
             if missing == Missing::Nothing {
                 return Ok(false);
             }
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
-            if half.is_none_or(|half| self.make_of(device, &first, pixel.as_deref(), Some(&half)).is_err()) {
-                self.compile(device, &first, pixel.as_deref(), compiled, name)?;
+            if half.is_none_or(|half| self.make_of(device, first, pixel, Some(&half)).is_err()) {
+                self.compile(device, first, pixel, compiled, name)?;
             }
             finished.inspect(|f| f.add(name));
             Ok(true)
-        };
+        });
         keep().map_err(|refused: Refused| Refused { why: format!("{}: {}", self.programs, refused.why), ..refused })
     }
 

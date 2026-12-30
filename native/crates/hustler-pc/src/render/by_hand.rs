@@ -5,7 +5,8 @@
 //! written for, and a wrong register would read other data and say nothing. So each stands here with the mark of that binding data, and where the pack
 //! has other data the pack's own program runs.
 //!
-//! `LARP_NATIVE_BY_HAND=0`: none of them, `=1`: on any card.
+//! `LARP_NATIVE_BY_HAND=0`: none of them, `=1`: on any card that has the width of waves they ask for.
+use super::compiled::{self, Name};
 use super::desc::Stage;
 use super::views;
 
@@ -86,12 +87,29 @@ pub(super) enum Instead {
     OtherBindings,
 }
 
-pub(super) fn instead(hash: u64, stage: Stage, bindings: &[u8]) -> Instead {
+/// The fewest and the most lanes a wave may have for a program: the validation part of its container says so (`PSV0`). One number twice for a
+/// program with a `WaveSize`; a driver refuses that one on a card without it.
+fn lanes(code: &[u8]) -> Option<[u32; 2]> {
+    let word = |at: usize| Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?));
+    let part = (0..word(28)? as usize).find_map(|n| {
+        let at = word(32 + 4 * n)? as usize;
+        (code.get(at..at + 4)? == b"PSV0").then_some(at + 8)
+    })?;
+    // (The size of the record, then 16 bytes that are each stage's own.)
+    Some([word(part + 20)?, word(part + 24)?])
+}
+
+fn runs_with(code: &[u8], waves: [u32; 2]) -> bool {
+    waves[1] != 0 && lanes(code).is_some_and(|[least, most]| least <= waves[1] && waves[0] <= most)
+}
+
+/// `waves`: the lanes the card's waves have, from and to.
+pub(super) fn instead(hash: u64, stage: Stage, bindings: &[u8], waves: [u32; 2]) -> Instead {
     match PROGRAMS
         .binary_search_by_key(&hash, |p| p.hash)
         .ok()
         .map(|i| &PROGRAMS[i])
-        .filter(|p| p.stage == stage)
+        .filter(|p| p.stage == stage && runs_with(p.code, waves))
     {
         None => Instead::Nothing,
         Some(p) if p.bound == mark(bindings) => Instead::This(p.code),
@@ -100,7 +118,7 @@ pub(super) fn instead(hash: u64, stage: Stage, bindings: &[u8]) -> Instead {
 }
 
 /// Whether they run on a card, `asked` being what the switch says.
-pub(super) fn wanted(asked: Option<&str>, rx_9000: bool) -> bool {
+fn wanted(asked: Option<&str>, rx_9000: bool) -> bool {
     match asked.map(str::trim) {
         Some("0" | "off") => false,
         Some("1" | "on") => true,
@@ -108,17 +126,30 @@ pub(super) fn wanted(asked: Option<&str>, rx_9000: bool) -> bool {
     }
 }
 
-/// The same for this run.
-pub(super) fn wanted_here() -> bool {
-    let on = wanted(
-        std::env::var("LARP_NATIVE_BY_HAND").ok().as_deref(),
-        super::card::is_rx_9000(),
-    );
-    tracing::info!(
-        "PC renderer: programs by hand in the place of the pack's (LARP_NATIVE_BY_HAND): {}",
-        if on { "on" } else { "off" }
-    );
-    on
+fn enabled(rx_9000: bool) -> bool {
+    wanted(std::env::var("LARP_NATIVE_BY_HAND").ok().as_deref(), rx_9000)
+}
+
+fn named(key: Name, on: bool) -> Name {
+    if !on {
+        return key;
+    }
+    PROGRAMS.iter().fold(key, |key, p| {
+        [&p.hash.to_le_bytes()[..], &p.bound.to_le_bytes(), p.code].iter().fold(key, |key, part| compiled::name(key, part))
+    })
+}
+
+/// The name of what was compiled ahead of play, with these programs in it: where they changed, or are switched on or off, it is looked through once
+/// more. (Before there is a device nobody knows its waves; which programs they leave out does not matter here.)
+pub(super) fn warmup_key(key: Name, rx_9000: bool) -> Name {
+    named(key, enabled(rx_9000))
+}
+
+/// The waves of the card if the programs run there, else noughts.
+pub(super) fn supported(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> [u32; 2] {
+    let on = enabled(super::card::is_rx_9000());
+    tracing::info!("PC renderer: programs by hand in the place of the pack's (LARP_NATIVE_BY_HAND): {}", if on { "on" } else { "off" });
+    if on { super::card::wave_limits(device) } else { [0, 0] }
 }
 
 #[cfg(test)]
@@ -141,18 +172,39 @@ mod tests {
     }
 
     #[test]
+    fn a_program_runs_only_where_the_card_has_its_waves() {
+        for p in &PROGRAMS {
+            let [least, most] = lanes(p.code).expect("a program says its lanes");
+            assert!((least, most) == (32, 32) || (least, most) == (64, 64) || (least, most) == (0, u32::MAX), "{:016x}: {least} {most}", p.hash);
+            for waves in [[0, 0], [32, 32], [64, 64], [32, 64]] {
+                let runs = matches!(instead(p.hash, p.stage, &[7; 64], waves), Instead::OtherBindings);
+                assert_eq!(runs, waves[1] != 0 && (least == 0 || waves.contains(&least)), "{:016x} {waves:?}", p.hash);
+            }
+        }
+        // `[WaveSize(64)]`, which NVIDIA's cards do not have.
+        assert_eq!(lanes(PROGRAMS.iter().find(|p| p.hash == 0x6529_8064_04ce_c985).unwrap().code), Some([64, 64]));
+        assert!(lanes(b"DXBC").is_none() && lanes(&[0xff; 64]).is_none());
+    }
+
+    #[test]
+    fn what_was_compiled_ahead_is_another_with_them() {
+        assert_eq!(named(compiled::NAMELESS, false), compiled::NAMELESS);
+        assert_ne!(named(compiled::NAMELESS, true), compiled::NAMELESS);
+    }
+
+    #[test]
     fn a_program_runs_only_with_the_bindings_it_was_written_for() {
         let p = &PROGRAMS[0];
         assert!(matches!(
-            instead(p.hash, p.stage, &[7; 64]),
+            instead(p.hash, p.stage, &[7; 64], [32, 64]),
             Instead::OtherBindings
         ));
         assert!(matches!(
-            instead(p.hash, Stage::Pixel, &[7; 64]),
+            instead(p.hash, Stage::Pixel, &[7; 64], [32, 64]),
             Instead::Nothing
         ));
         assert!(matches!(
-            instead(p.hash ^ 1, p.stage, &[7; 64]),
+            instead(p.hash ^ 1, p.stage, &[7; 64], [32, 64]),
             Instead::Nothing
         ));
         // The digest does not count, everything before it does.
@@ -180,7 +232,7 @@ mod tests {
     fn they_all_fit_the_pack() {
         let (plain, by_hand) = (
             Pack::open(&real()).unwrap(),
-            Pack::open(&real()).unwrap().with_by_hand(true),
+            Pack::open(&real()).unwrap().with_by_hand([32, 64]),
         );
         let mut unfit = Vec::new();
         for p in &PROGRAMS {

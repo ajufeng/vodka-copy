@@ -62,6 +62,12 @@ unsafe fn asked<T: Default>(device: &ID3D12Device, group: D3D12_FEATURE) -> T {
     if known { said } else { T::default() }
 }
 
+pub(super) fn wave_limits(device: &ID3D12Device) -> [u32; 2] {
+    // SAFETY: OPTIONS1 writes the matching D3D12 feature structure.
+    let limits = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(device, D3D12_FEATURE_D3D12_OPTIONS1) };
+    if limits.WaveOps.as_bool() { [limits.WaveLaneCountMin, limits.WaveLaneCountMax] } else { [0, 0] }
+}
+
 impl Can {
     fn of(device: &ID3D12Device) -> Can {
         // (This one says how much of what it is asked for there is.)
