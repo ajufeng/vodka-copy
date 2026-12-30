@@ -8,8 +8,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
@@ -43,8 +43,6 @@ pub(super) struct Met {
     unheard: AtomicU64,
     /// Those created during play.
     pub(super) soon: Soon,
-    /// What the engine's call does with one of those before it returns ([`super::soon::in_call`]).
-    pub(super) in_call: OnceLock<Box<dyn Fn(&[u8]) + Send + Sync>>,
 }
 
 impl Met {
@@ -59,7 +57,6 @@ impl Met {
             looked: AtomicU64::new(0),
             unheard: AtomicU64::new(0),
             soon: Soon::default(),
-            in_call: OnceLock::new(),
         }
     }
 
@@ -69,10 +66,8 @@ impl Met {
         if self.record {
             self.new.lock().unwrap_or_else(PoisonError::into_inner).push(words.clone());
         }
-        if self.early && self.soon.created(words)
-            && let Some(does) = self.in_call.get()
-        {
-            does(words);
+        if self.early {
+            self.soon.created(words, Instant::now);
         }
     }
 

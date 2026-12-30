@@ -422,6 +422,8 @@ fn meanwhile(_place: usize) {
 /// How far the pipelines asked for are.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
+    pub soon_resident: u64,
+    pub compile_starts: u64,
     /// Of those made, the ones the driver had only to be given back, and the time those took.
     pub from_disk: u64,
     pub from_disk_milliseconds: f64,
@@ -510,6 +512,8 @@ struct Shared {
     queues: Mutex<Queues>,
     /// Something is in the queues, or it is over.
     work: Condvar,
+    soon_resident: AtomicU64,
+    compile_starts: AtomicU64,
     asked: AtomicU64,
     /// Workers actually making a state. Counting both queues would count promoted jobs twice.
     making: AtomicU64,
@@ -647,6 +651,8 @@ impl Pipelines {
             signatures: Mutex::default(),
             queues: Mutex::default(),
             work: Condvar::new(),
+            soon_resident: AtomicU64::new(0),
+            compile_starts: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             making: AtomicU64::new(0),
             made: AtomicU64::new(0),
@@ -742,6 +748,8 @@ impl Pipelines {
         let [made, failed, asked, micros, longest] = [&s.made, &s.failed, &s.asked, &s.micros, &s.longest_micros].map(|n| n.load(Ordering::Acquire));
         let signatures = lock(&s.signatures);
         Stats {
+            soon_resident: s.soon_resident.load(Ordering::Relaxed),
+            compile_starts: s.compile_starts.load(Ordering::Relaxed),
             from_disk: s.from_disk.load(Ordering::Acquire),
             from_disk_milliseconds: s.from_disk_micros.load(Ordering::Acquire) as f64 / 1000.0,
             made,
@@ -938,6 +946,9 @@ impl Shared {
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
             lock(&self.all).entry(key).or_insert(fresh).clone()
         });
+        if urgency == SOON && !made.state.load(Ordering::SeqCst).is_null() {
+            self.soon_resident.fetch_add(1, Ordering::Relaxed);
+        }
         if made.request(urgency, &self.asked, &self.failed) && made.failed().is_none() {
             // One less urgent so far stands in that queue too: whoever comes to it second finds it begun.
             let mut q = lock(&self.queues);
@@ -1064,7 +1075,9 @@ impl Shared {
             }
             // A prevalidated smooth state above was made before this batch.
             // A rejected cache blob that had to be rebuilt counts as a build.
-            recipe.make(&self.device, &self.pack, self.compiled.as_ref())
+            recipe.make_counted(&self.device, &self.pack, self.compiled.as_ref(), || {
+                self.compile_starts.fetch_add(1, Ordering::Relaxed);
+            })
                 .inspect(|(_, from_disk)| {
                     self.activity.record(*from_disk);
                     if !from_disk {
@@ -1314,9 +1327,16 @@ struct Recipe {
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
+        self.make_counted(device, pack, compiled, || {})
+    }
+
+    fn make_counted(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, start: impl FnOnce()) -> Result<(ID3D12PipelineState, bool), String> {
         let make = || {
             let (first, pixel) = self.programs.code(pack)?;
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
+            let Some(compiled) = compiled.filter(|_| self.lasting) else {
+                start();
+                return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false));
+            };
             let name = self.name_with(&first, pixel.as_deref());
             if let Some(blob) = compiled.get(name) {
                 if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
@@ -1324,6 +1344,7 @@ impl Recipe {
                 }
                 compiled.refused();
             }
+            start();
             Ok((self.compile(device, &first, pixel.as_deref(), compiled, name)?, false))
         };
         make().map_err(|why: String| format!("{}: {why}", self.programs))
@@ -2036,7 +2057,10 @@ pub(crate) mod tests {
         assert_eq!((stats.made, stats.failed, stats.waiting), (4, 0, 0));
         assert!(soon.iter().all(|m| m.state().is_some() && m.asked_soon().is_some()) && ahead[0].asked_soon().is_none());
         // Asked for once more it is not made again.
+        assert_eq!((stats.compile_starts, stats.soon_resident), (4, 0));
         pipelines.soon(&with_mask(1), false);
+        assert_eq!(pipelines.stats().soon_resident, 1);
+        assert_eq!(pipelines.stats().compile_starts, 4);
         let q = lock(&pipelines.shared.queues);
         assert!(q.now.is_empty() && q.soon.is_empty() && q.ahead.is_empty());
     }
