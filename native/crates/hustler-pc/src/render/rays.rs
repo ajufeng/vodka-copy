@@ -281,13 +281,15 @@ impl FileOwner {
 
 /// Memory of one structure.
 #[derive(Clone, Copy, Debug, Default)]
-struct Taken {
-    len: u64,
+pub(super) struct Taken {
+    /// The same address can be dealt out again while another context prepares its build.
+    generation: u64,
+    pub(super) len: u64,
     /// The file's geometry record, independent of the table slot carrying the entry.
     file: Option<FileOwner>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
-    built: Option<Built>,
+    pub(super) built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
 }
@@ -605,9 +607,9 @@ impl Rays {
     pub(super) fn take_for(&self, bytes: u64, file: Option<FileOwner>) -> Option<u64> {
         match self.structures.take(bytes) {
             Ok(at) => {
-                self.counts.taken.fetch_add(1, Relaxed);
+                let generation = self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
-                self.taken().insert(at, Taken { len: bytes, file, ..Default::default() });
+                self.taken().insert(at, Taken { generation, len: bytes, file, ..Default::default() });
                 Some(self.structures.va + at)
             }
             Err(_) => {
@@ -638,10 +640,10 @@ impl Rays {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
         }
-        self.counts.taken.fetch_add(1, Relaxed);
+        let generation = self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
         let mut taken = self.taken();
-        let before = taken.insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+        let before = taken.insert(at, Taken { generation, len: bytes, dealt: true, ..Default::default() });
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
@@ -769,17 +771,17 @@ impl Rays {
 
     /// How much memory a structure's address has, and what was built there.
     pub(super) fn at(&self, address: u64) -> Option<(u64, Option<Built>)> {
-        self.at_for(address, None)
+        self.at_for(address, None).map(|t| (t.len, t.built))
     }
 
     /// An unpack must still name the exact start allocated to this file's record.
-    pub(super) fn at_for(&self, address: u64, file: Option<FileOwner>) -> Option<(u64, Option<Built>)> {
+    pub(super) fn at_for(&self, address: u64, file: Option<FileOwner>) -> Option<Taken> {
         if !self.holds(address) {
             return None;
         }
         self.taken().get(&(address - self.structures.va))
             .filter(|t| file.is_none_or(|f| t.file.is_some_and(|owner| f.matches(owner))))
-            .map(|t| (t.len, t.built))
+            .copied()
     }
 
     /// Where a view of the structure at `address` leads: there if one is built, else to one with nothing in it.
@@ -789,12 +791,13 @@ impl Rays {
 
     /// A structure is built at an address from here on. Keep room for more instances on the next top-level build.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64) -> u32 {
+    /// `None` if the allocation changed during preparation. Never publish the old build into its replacement.
+    pub(super) fn built(&self, address: u64, target: &Taken, built: Built, beside: u64) -> Option<u32> {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
-        self.notes("built", at, built.flags.into());
         let mut taken = self.taken();
-        let Some(t) = taken.get_mut(&at) else { return NOWHERE };
+        let t = taken.get_mut(&at).filter(|t| t.generation == target.generation)?;
+        self.notes("built", at, built.flags.into());
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
             self.pool.leave(place, bytes, now);
@@ -807,7 +810,7 @@ impl Rays {
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
         self.places.put((at / ALIGN) as u32, built.instance_place(place));
-        place.unwrap_or(NOWHERE)
+        Some(place.unwrap_or(NOWHERE))
     }
 
     /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
