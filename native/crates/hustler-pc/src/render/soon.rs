@@ -135,6 +135,9 @@ mod tests {
         let there = Arc::new(pack("early", &[(7, 3, 0, Vec::new(), Vec::new())]));
         for early in [false, true] {
             let met = Met::new(there.clone(), true, early);
+            if early {
+                assert!(met.soon.configure(true, false, false, |_| ()));
+            }
             let words: Arc<[u8]> = vec![1, 2].into();
             met.soon.of.lock().unwrap().since = Some(Instant::now() - 3 * STRETCH);
             met.pipeline(&words);

@@ -1485,6 +1485,7 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     d.set(at::DEPTH, deep);
     // SAFETY: the context's thread, as all below.
     unsafe { without_list_clone(|| d.rec.clear(3, true, true)) };
+    d.r.counts.take(&mut d.rec.tally);
     assert_eq!(d.count(|c| &c.clears), 1);
     // Through that one nothing is cleared: neither the depth nor the stencil the draws below are tested against.
     put(of_depth + 0x84, 1f32);
@@ -1493,6 +1494,7 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     d.raise(engine::TARGETS);
     // SAFETY: as above.
     unsafe { d.rec.clear(0, true, true) };
+    d.r.counts.take(&mut d.rec.tally);
     assert_eq!((d.count(|c| &c.clears), d.count(|c| &c.kept)), (2, 1));
     d.set(at::DEPTH, deep);
     d.raise(engine::TARGETS);
@@ -1627,6 +1629,7 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     unsafe { d.rec.copy_item(item) };
     assert_eq!(d.memory(RESULTS + 0x100, 3), there[..3]);
     (0..=8).for_each(|_| d.r.frame());
+    d.r.counts.take(&mut d.rec.tally);
     assert_eq!(d.count(|c| &c.copies), 13, "{}", d.r.line());
     d.rec.segment();
     d.quiet();
