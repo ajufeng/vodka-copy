@@ -222,13 +222,15 @@ pub(crate) struct Counts {
     waited: AtomicU64,
 }
 
+/// Whether `LARP_ASYNC_COMPUTE` turns async compute off. The engine is asked by the same words (`crate::engine::threads`).
+pub(crate) fn async_compute_off(setting: Option<&str>) -> bool {
+    matches!(setting.map(str::trim), Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO"))
+}
+
 // Queue and list types must agree for the life of a Submission. Off still keeps
 // four separate dispatch queues and their own fences in Native.
 fn command_types(setting: Option<&str>) -> [D3D12_COMMAND_LIST_TYPE; 2] {
-    let dispatch = match setting.map(str::trim) {
-        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => D3D12_COMMAND_LIST_TYPE_DIRECT,
-        _ => D3D12_COMMAND_LIST_TYPE_COMPUTE,
-    };
+    let dispatch = if async_compute_off(setting) { D3D12_COMMAND_LIST_TYPE_DIRECT } else { D3D12_COMMAND_LIST_TYPE_COMPUTE };
     [D3D12_COMMAND_LIST_TYPE_DIRECT, dispatch]
 }
 

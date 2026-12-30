@@ -288,7 +288,7 @@ Work without a kind of its own asks by 0x2, and is recorded by functions in tabl
 with the drawing; the log's line says how often. (At their own calls only. Jobs that draw ask the same for the marks they leave for such work, and one of them
 told "no" was a mark nobody left: the game stood still.)
 
-`LARP_PC_BESIDE=0` turns it off by the engine's own switch; then all dispatches stand in the lists that draw. `on` takes all kinds, a hexadecimal number
+`LARP_PC_BESIDE=0`, or the launcher's `LARP_ASYNC_COMPUTE=0`, turns it off by the engine's own switch; then all dispatches stand in the lists that draw. `on` takes all kinds, a hexadecimal number
 those; several with a `+` between them take turns, a stretch between two reports each (`LARP_PC_RENDER_EVERY=<frames>`). The log's line about recording says
 how long threads waited for a context, and the one about lists how many each queue ran.
 
@@ -564,8 +564,9 @@ nought at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says where ever
 ## Play preferences
 
 Play native and standalone `--launcher-config` use the saved VSync, mip bias, Resizable BAR and overlay theme.
-They also use the launcher's async compute and cinematic bar settings. Turning async compute off puts
-dispatches on direct queues and keeps their separate fences. Removing cinematic bars affects cutscenes and
+They also use the launcher's async compute and cinematic bar settings. Turning async compute off has the
+engine record its dispatches with the drawing (`LARP_PC_BESIDE` can still ask for them beside it), and puts
+what still goes to the four dispatch queues on direct queues with their separate fences. Removing cinematic bars affects cutscenes and
 the idle camera on the supported build. It leaves the window's aspect ratio alone. Both choices apply at launch.
 Full preparation warms learned pipelines unless lazy pipelines are enabled. Standalone `--warmup-learned`
 can also request that warmup explicitly. The active profile can override `LARP_ALLOW_TAA_OFF` and, on NVIDIA,
