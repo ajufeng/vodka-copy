@@ -470,8 +470,10 @@ fn only_an_unconsumed_fence_notification_survives_a_poll() {
     }
     // A different queue advanced just after the timeout. A late word then clears while this watch remains armed.
     assert_eq!(step(b, true, true, LOOK, WAIT_TIMEOUT), 2);
+    // A wake from `signals.wake` (WAIT_LATE) does not consume `queue_wake`, so `pending` stays armed.
+    assert_eq!(step(b, true, true, LOOK, WAIT_LATE), 2);
     assert_eq!(step(b, true, false, INFINITE, WAIT_OBJECT_0), 2);
-    // A wake can come from a new late word even if no queue advanced.
+    // A `queue_wake` hit consumes the registration even if no queue advanced.
     assert_eq!(step(b, true, true, LOOK, WAIT_OBJECT_0), 3);
     assert_eq!(step(b, false, false, LOOK, WAIT_TIMEOUT), 4);
     assert_eq!(step(b, true, true, LOOK, WAIT_FAILED), 5);
@@ -509,6 +511,8 @@ fn a_thread_follows_the_queues() {
 fn satisfied_wait_coalesces_batches_and_by_card_write_uses_event_wake() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(b) = Bench::new() else { return };
+    let worker = b.s.clone();
+    std::thread::spawn(move || worker.work());
     let word = AtomicU64::new(0);
     let addr = word.as_ptr() as u64;
     let done: Arc<Word> = Arc::default();
@@ -519,19 +523,47 @@ fn satisfied_wait_coalesces_batches_and_by_card_write_uses_event_wake() {
     let calls_before = b.s.counts.calls[0].load(Relaxed);
     b.s.go(0, vec![b.copy(false, 0, 1), Order::Wait { address: addr, value: 5 }, b.copy(false, 1, 2)]);
     b.s.signal(0, &done, 1);
-    b.until("coalesced batch", || done.now() == 1);
+    let began = Instant::now();
+    while done.now() != 1 {
+        assert!(began.elapsed() < Duration::from_secs(5), "coalesced batch did not land");
+        std::thread::sleep(Duration::from_micros(200));
+    }
     // The already-satisfied wait must not split ExecuteCommandLists into two calls.
     assert_eq!(b.s.counts.calls[0].load(Relaxed), calls_before + 1);
     assert_eq!(b.has(3), [9, 9, 9]);
 
-    // A GPU-written fence (`Order::Write`) arms a completion event without requesting 1 ms polling.
-    let gpu_word = AtomicU64::new(0);
+    // Gate a GPU-written fence (`Order::Write`) behind a CPU-signaled wait so `worker` is
+    // deterministically asleep in `WaitForMultipleObjects(..., INFINITE)` before the GPU write
+    // completes and wakes it via `SetEventOnCompletion` on `signals.wake` (with no `signal()`
+    // and no manual `land()`).
+    let gate_word = Box::leak(Box::new(AtomicU64::new(0)));
+    let gate_addr = gate_word.as_ptr() as u64;
+    b.s.told(gate_addr, 0);
+    let gpu_word = Box::leak(Box::new(AtomicU64::new(0)));
     let gpu_addr = gpu_word.as_ptr() as u64;
-    b.s.go(0, vec![b.copy(false, 0, 1), Order::Write { address: gpu_addr, value: 7 }]);
-    assert!(b.s.signals.any_late());
+    b.s.go(0, vec![
+        Order::Wait { address: gate_addr, value: 1 },
+        b.copy(false, 0, 1),
+        Order::Write { address: gpu_addr, value: 7 },
+    ]);
     assert!(!b.s.signals.any_poll_late(), "by_card fence write should be event-driven, not 1 ms polled");
+    std::thread::sleep(Duration::from_millis(15));
+    assert_eq!(gpu_word.load(Acquire), 0, "Order::Write should still be gated before release");
+    gate_word.store(1, Release);
+    b.s.told(gate_addr, 1);
+    let began = Instant::now();
+    while gpu_word.load(Acquire) != 7 || b.s.signals.any_late() {
+        assert!(began.elapsed() < Duration::from_secs(5), "work() did not wake from by_card Order::Write");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(!b.s.signals.any_late());
+    assert!(!b.s.signals.any_poll_late());
+    // Now drain the queue batch so `b.quiet()` sees the pair returned.
     b.s.signal(0, &done, 2);
-    b.until("gpu write done", || done.now() == 2 && !b.s.signals.any_late());
-    assert_eq!(gpu_word.load(Relaxed), 7);
+    let wait_done = Instant::now();
+    while done.now() != 2 {
+        assert!(wait_done.elapsed() < Duration::from_secs(5), "batch 2 did not land");
+        std::thread::sleep(Duration::from_micros(200));
+    }
     b.quiet();
 }

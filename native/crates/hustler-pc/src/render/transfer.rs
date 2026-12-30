@@ -320,7 +320,7 @@ impl Recorder {
                 }
             }
             self.worked = true;
-            r.counts.clears.fetch_add(1, Relaxed);
+            self.tally.clears += 1;
             if listing::on() {
                 let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
                 self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
@@ -520,7 +520,7 @@ impl Recorder {
                 None => self.copy_bytes(to, (self.r.engine.address_of)(object), u64::from(get::<u32>(item + 0x24))),
             };
             match done {
-                Ok(()) => _ = self.r.counts.copies.fetch_add(1, Relaxed),
+                Ok(()) => self.tally.copies += 1,
                 Err(why) => self.r.why(&format!("a copy: {why}")),
             }
         }

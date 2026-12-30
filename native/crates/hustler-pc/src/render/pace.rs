@@ -25,8 +25,8 @@ const BEGINS_ANYWAY: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept.
 const AWAKE: Duration = Duration::from_micros(1500);
-/// With a high-resolution waitable timer, wake jitter stays well under 0.5 ms.
-const AWAKE_HIRES: Duration = Duration::from_micros(600);
+/// With a high-resolution waitable timer, leave a 1 ms spin tail for hybrid CPU and Wine/Proton jitter.
+const AWAKE_HIRES: Duration = Duration::from_micros(1000);
 
 /// The title's effective interval, before any extra hold for a picture.
 /// Reflex reads this without locking the clock. Zero until the first set or wait.
@@ -240,15 +240,17 @@ fn sleep_until(started: Instant, time: Duration) -> Duration {
         return Duration::ZERO;
     }
     let until = started + time;
-    let slept_hires = HIRES_TIMER.with(|timer| {
-        let Some(timer) = timer.as_ref() else { return false };
-        if let Some(most) = time.checked_sub(AWAKE_HIRES) {
-            return timer.sleep(most);
-        }
-        true
-    });
+    let slept_hires = HIRES_TIMER
+        .try_with(|timer| {
+            let Some(timer) = timer.as_ref() else { return false };
+            if let Some(most) = until.saturating_duration_since(Instant::now()).checked_sub(AWAKE_HIRES) {
+                return timer.sleep(most);
+            }
+            true
+        })
+        .unwrap_or(false);
     if !slept_hires
-        && let Some(most) = time.checked_sub(AWAKE)
+        && let Some(most) = until.saturating_duration_since(Instant::now()).checked_sub(AWAKE)
     {
         std::thread::sleep(most);
     }
@@ -272,6 +274,28 @@ mod tests {
         assert_eq!(cap_wait(2 * MS, 5 * MS, 6 * MS, Duration::ZERO), Duration::ZERO);
         assert_eq!(cap_wait(2 * MS, 2 * MS, MS, 3 * MS), 3 * MS);
         assert_eq!(sleep_until(Instant::now(), Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn hires_sleep_until_hits_deadline_without_excess_overshoot() {
+        // Past deadline returns promptly without spinning or sleeping.
+        let past = Instant::now().checked_sub(Duration::from_millis(5)).unwrap();
+        let call_start = Instant::now();
+        assert!(sleep_until(past, Duration::from_millis(2)) >= Duration::from_millis(5));
+        assert!(call_start.elapsed() < Duration::from_millis(2), "past deadline slept unexpectedly");
+        // Exercise the high-resolution waitable timer path (`target > AWAKE_HIRES`).
+        let mut overshoots = Vec::with_capacity(16);
+        let target = Duration::from_millis(3);
+        for _ in 0..16 {
+            let took = sleep_until(Instant::now(), target);
+            assert!(took >= target, "woke early: {took:?} < {target:?}");
+            overshoots.push(took - target);
+        }
+        overshoots.sort_unstable();
+        if HiResTimer::new().is_some() {
+            let median = overshoots[overshoots.len() / 2];
+            assert!(median < Duration::from_millis(1), "median wake overshoot too high: {median:?} ({overshoots:?})");
+        }
     }
 
     #[test]

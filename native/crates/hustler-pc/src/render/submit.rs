@@ -23,10 +23,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ord
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, INFINITE, SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, WaitForSingleObject, WaitOnAddress,
+    CreateEventW, GetCurrentThread, INFINITE, SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, WaitForMultipleObjects, WaitOnAddress,
     WakeByAddressAll,
 };
 use windows::core::Interface;
@@ -246,13 +246,28 @@ pub(crate) struct Submission {
     /// Whether there are more of the first kind since [`Self::make_ready`] looked.
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
+    /// Auto-reset event dedicated to `SetEventOnMultipleFenceCompletion` on queue fences.
+    queue_wake: Event,
     signals: Signals,
     pub(crate) counts: Counts,
 }
 
-/// A late word can take several polls while the five queues stand still. A timeout does not
-/// consume the auto-reset event, and this worker is its only waiter. Keep the registration
-/// only in that case. On any wake (including a new late word) or error, arm it afresh.
+/// Return code from `WaitForMultipleObjects(&[queue_wake, signals.wake], ...)` when `signals.wake` fired.
+const WAIT_LATE: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+
+/// Scratch buffers reused across `Submission::land_with` calls on the worker thread.
+#[derive(Default)]
+struct LandScratch {
+    completed: Vec<Landing>,
+    freed: [Vec<usize>; 2],
+    drop_upscalers: Vec<Arc<dyn Send + Sync>>,
+    drop_scenes: Vec<Arc<super::framegen::Copies>>,
+}
+
+/// A late word or `by_card` write can wake `signals.wake` or time out while the five queues
+/// stand still. Neither consumes `queue_wake`, and this worker is its only waiter, so keep the
+/// `SetEventOnMultipleFenceCompletion` registration in both cases. Only a `queue_wake` hit
+/// (`WAIT_OBJECT_0`) or an error clears `pending`.
 fn wait_for_queues(
     pending: &mut Option<[u64; QUEUES]>,
     done: [u64; QUEUES],
@@ -264,7 +279,8 @@ fn wait_for_queues(
     let armed = reuse || arm(done.map(|d| d + 1));
     let limit = if armed && !late() { INFINITE } else { LOOK };
     let result = wait(limit);
-    if result != WAIT_TIMEOUT || !armed {
+    let keep = armed && (result == WAIT_TIMEOUT || result == WAIT_LATE);
+    if !keep {
         *pending = None;
     } else if !reuse {
         *pending = Some(done);
@@ -285,6 +301,8 @@ impl Submission {
             // SAFETY: a plain creation.
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
+        // SAFETY: a plain creation.
+        let queue_wake = Event(unsafe { CreateEventW(None, false, false, None) }.map_err(err("an event for our queues"))?);
         Ok(Submission {
             command_types,
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
@@ -294,6 +312,7 @@ impl Submission {
             free: Default::default(),
             ready: Default::default(),
             more: Default::default(),
+            queue_wake,
             signals: Signals::new(device)?,
             counts: Counts::default(),
         })
@@ -420,59 +439,82 @@ impl Submission {
     }
 
     /// Does what waited for the card, as far as it has come. How far that is.
+    #[cfg(test)]
     pub(crate) fn land(&self) -> [u64; QUEUES] {
+        self.land_with(&mut LandScratch::default())
+    }
+
+    fn land_with(&self, scratch: &mut LandScratch) -> [u64; QUEUES] {
         // SAFETY: plain queries. (A device that is gone says all ones: nothing of it matters any more.)
         let done = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
-        let mut freed: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        let mut drop_upscalers: Vec<Arc<dyn Send + Sync>> = Vec::new();
-        let mut drop_scenes: Vec<Arc<super::framegen::Copies>> = Vec::new();
-        let mut completed: Vec<Landing> = Vec::new();
+        scratch.freed[0].clear();
+        scratch.freed[1].clear();
         for (card, &done) in self.cards.iter().zip(&done) {
-            completed.clear();
+            scratch.completed.clear();
             {
                 let mut landing = lock(&card.landing);
                 while landing.front().is_some_and(|l| l.n <= done) {
-                    completed.push(landing.pop_front().expect("just seen"));
+                    scratch.completed.push(landing.pop_front().expect("just seen"));
                 }
             }
-            if completed.is_empty() {
+            if scratch.completed.is_empty() {
                 continue;
             }
-            // Mark pairs as no longer begun in one lock acquisition before waking waiting threads
-            // (so `through()`/`still()` never see finished pairs as still begun), while deferring
-            // resource drops and `free`/`more` updates until after `word.reached()`.
-            let mut max_us = 0u64;
-            let any_ran = completed.iter().any(|l| !l.ran.is_empty());
+            let any_ran = scratch.completed.iter().any(|l| !l.ran.is_empty());
             if any_ran {
-                let mut pairs = lock(&self.pairs);
-                for l in &completed {
-                    for Ran { pair, .. } in &l.ran {
-                        let p = &mut pairs[*pair];
-                        if let Some(s) = p.scene.take() {
-                            drop_scenes.push(s);
+                // Detach held scene/upscaler references first while keeping `begun = true`,
+                // then drop them and run completion hooks unlocked before `still()`/`through()`
+                // can observe the pairs as idle.
+                scratch.drop_scenes.clear();
+                scratch.drop_upscalers.clear();
+                {
+                    let mut pairs = lock(&self.pairs);
+                    for l in &scratch.completed {
+                        for Ran { pair, .. } in &l.ran {
+                            let p = &mut pairs[*pair];
+                            if let Some(s) = p.scene.take() {
+                                scratch.drop_scenes.push(s);
+                            }
+                            if let Some(u) = p.upscaler.take() {
+                                scratch.drop_upscalers.push(u);
+                            }
                         }
-                        if let Some(u) = p.upscaler.take() {
-                            drop_upscalers.push(u);
-                        }
-                        (p.begun, p.sent) = (false, false);
-                        max_us = max_us.max(p.since.elapsed().as_micros() as u64);
-                        freed[p.kind].push(*pair);
                     }
                 }
-            }
-            if max_us != 0 {
-                self.counts.longest.fetch_max(max_us, Relaxed);
-            }
-            for l in &completed {
-                for Ran { raw, .. } in &l.ran {
-                    if done != u64::MAX
-                        && let Some(work) = raw
-                    {
-                        work.complete();
+                scratch.drop_scenes.clear();
+                scratch.drop_upscalers.clear();
+                let clock = clock::there();
+                for l in &scratch.completed {
+                    for Ran { pair, marks, raw, .. } in &l.ran {
+                        if done != u64::MAX
+                            && let Some(work) = raw
+                        {
+                            work.complete();
+                        }
+                        if let Some(clock) = clock {
+                            clock.landed(card.kind, *pair, marks);
+                        }
                     }
                 }
+                let mut max_us = 0u64;
+                {
+                    let mut pairs = lock(&self.pairs);
+                    for l in &scratch.completed {
+                        for Ran { pair, .. } in &l.ran {
+                            let p = &mut pairs[*pair];
+                            (p.begun, p.sent) = (false, false);
+                            max_us = max_us.max(p.since.elapsed().as_micros() as u64);
+                            scratch.freed[p.kind].push(*pair);
+                        }
+                    }
+                }
+                if max_us != 0 {
+                    self.counts.longest.fetch_max(max_us, Relaxed);
+                }
+            }
+            for l in &scratch.completed {
                 for &(address, value) in &l.notes {
                     if word(address & !7).is_some() {
                         // SAFETY: memory of the title's, which its card's queue was told to write.
@@ -481,17 +523,13 @@ impl Submission {
                 }
                 labels::went("through", card.kind, l.word.address(), l.value);
                 l.word.reached(l.value);
-                if let Some(clock) = clock::there() {
-                    for Ran { pair, marks, .. } in &l.ran {
-                        clock.landed(card.kind, *pair, marks);
-                    }
-                }
             }
         }
+        scratch.completed.clear();
         let mut woke = false;
-        for (kind, batch) in freed.into_iter().enumerate() {
+        for (kind, batch) in scratch.freed.iter_mut().enumerate() {
             if !batch.is_empty() {
-                lock(&self.free[kind]).extend(batch);
+                lock(&self.free[kind]).extend(batch.drain(..));
                 woke = true;
             }
         }
@@ -499,9 +537,6 @@ impl Submission {
             *lock(&self.more.0) = true;
             self.more.1.notify_one();
         }
-        // Release COM/upscaler resources outside every lock and after waking engine threads.
-        drop(drop_scenes);
-        drop(drop_upscalers);
         done
     }
 
@@ -510,10 +545,12 @@ impl Submission {
         // SAFETY: this thread's own. (The engine's threads wait for what it writes.)
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         let fences: [Option<ID3D12Fence>; QUEUES] = std::array::from_fn(|which| Some(self.cards[which].done.clone()));
+        let wakes = [self.queue_wake.0, self.signals.wake.0];
+        let mut scratch = LandScratch::default();
         let mut pending = None;
         let mut gone = false;
         loop {
-            let done = self.land();
+            let done = self.land_with(&mut scratch);
             if done.contains(&u64::MAX) {
                 pending = None;
                 if !std::mem::replace(&mut gone, true) {
@@ -525,7 +562,7 @@ impl Submission {
             wait_for_queues(
                 &mut pending,
                 done,
-                // SAFETY: one target per fence. The fences and the event live as long as self.
+                // SAFETY: one target per fence. The fences and `queue_wake` live as long as self.
                 |next| unsafe {
                     self.device
                         .SetEventOnMultipleFenceCompletion(
@@ -533,13 +570,13 @@ impl Submission {
                             next.as_ptr(),
                             QUEUES as u32,
                             D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY,
-                            self.signals.wake.0,
+                            self.queue_wake.0,
                         )
                         .is_ok()
                 },
                 || self.signals.any_poll_late(),
-                // SAFETY: this worker's event, as above.
-                |limit| unsafe { WaitForSingleObject(self.signals.wake.0, limit) },
+                // SAFETY: both event handles live as long as self.
+                |limit| unsafe { WaitForMultipleObjects(&wakes, false, limit) },
             );
         }
     }
@@ -885,24 +922,35 @@ impl Signals {
             late = lock(&self.late);
         }
         let by_card = before.is_none();
-        // Publish `Late` and `self.any = true` BEFORE arming `SetEventOnCompletion` (while holding `self.late`),
-        // so any synchronous or immediate wakeup from D3D12 is guaranteed to observe `any == true` and synchronize on `self.late`.
+        // Publish `Late` and `self.any = true` before arming `SetEventOnCompletion` outside `self.late`,
+        // so `look()` sees the entry immediately without holding the mutex across the D3D12 call.
         late.push(Late { address, value, fence: fence.clone(), by_card, poll: !by_card });
         self.any.store(true, Release);
-        let event_armed = if by_card {
-            // SAFETY: live fence and live event handle owned by `self`.
-            unsafe { fence.SetEventOnCompletion(value, self.wake.0) }.is_ok()
-        } else {
-            false
-        };
-        if !event_armed {
-            if let Some(last) = late.last_mut() {
-                last.poll = true;
-            }
+        if !by_card {
             self.poll_late.store(true, Release);
         }
         drop(late);
-        if !event_armed {
+        if by_card {
+            // SAFETY: live fence and live `signals.wake` handle owned by `self`.
+            if unsafe { fence.SetEventOnCompletion(value, self.wake.0) }.is_err() {
+                let mut late = lock(&self.late);
+                let mut still_present = false;
+                for l in late.iter_mut() {
+                    if l.by_card && l.address == address && l.value == value {
+                        l.poll = true;
+                        still_present = true;
+                    }
+                }
+                if still_present {
+                    self.poll_late.store(true, Release);
+                }
+                drop(late);
+                if still_present {
+                    // SAFETY: ours.
+                    let _ = unsafe { SetEvent(self.wake.0) };
+                }
+            }
+        } else {
             // SAFETY: ours.
             let _ = unsafe { SetEvent(self.wake.0) };
         }
