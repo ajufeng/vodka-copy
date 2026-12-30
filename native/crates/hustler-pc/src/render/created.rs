@@ -286,15 +286,22 @@ fn decode<const BUILD: bool>(record: &[u8]) -> Result<Pipeline, String> {
 
 fn inputs<const BUILD: bool>(part: &[u8]) -> Result<Vec<Input>, String> {
     let mut r = Reader(part);
-    let mut out = Vec::new();
-    for _ in 0..r.word()? {
+    let count = r.word()? as usize;
+    // One length and six words follow for every input, even if the name is empty.
+    if count > r.0.len() / 28 {
+        return Err("it ends too early".to_owned());
+    }
+    let mut out = if BUILD { Vec::with_capacity(count) } else { Vec::new() };
+    for _ in 0..count {
         let len = r.word()?;
         let raw = r.take(len as usize)?;
         let mut name = Vec::new();
         if BUILD {
-            name = raw.to_vec();
+            name = Vec::with_capacity(raw.len() + 1);
+            name.extend_from_slice(raw);
             name.retain(|&c| c != 0);
             name.push(0);
+            name.shrink_to_fit();
         }
         let input = Input { name, index: r.word()?, format: DXGI_FORMAT(r.word()? as i32), slot: r.word()?, offset: r.word()?, per_instance: r.word()? != 0, step: r.word()? };
         if BUILD {
@@ -349,6 +356,22 @@ fn a_list_cut_short_is_read_as_far_as_it_is_whole() {
     }
     std::fs::write(&path, b"something else").unwrap();
     assert!(pipelines(&path).is_err());
+}
+
+#[test]
+fn input_names_have_one_terminator_and_counts_must_fit_the_record() {
+    let mut part = 1u32.to_le_bytes().to_vec();
+    part.extend(5u32.to_le_bytes());
+    part.extend(*b"A\0B\0C");
+    part.extend([0; 24]);
+    assert_eq!(inputs::<true>(&part).unwrap()[0].name, b"ABC\0");
+    assert!(inputs::<false>(&part).unwrap().is_empty());
+    for end in 0..part.len() {
+        assert!(inputs::<true>(&part[..end]).is_err());
+        assert!(inputs::<false>(&part[..end]).is_err());
+    }
+    assert!(inputs::<true>(&u32::MAX.to_le_bytes()).is_err());
+    assert!(inputs::<false>(&u32::MAX.to_le_bytes()).is_err());
 }
 
 #[test]
