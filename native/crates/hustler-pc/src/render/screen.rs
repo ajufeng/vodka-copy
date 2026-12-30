@@ -49,7 +49,7 @@ use crate::title::get;
 /// Buffers of the window: one is on the screen, one waits for it, one is drawn into.
 const BUFFERS: u32 = 3;
 /// Presents the card may not be through with. The next one waits.
-const IN_THE_AIR: usize = 8;
+pub(super) const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_corner.dxil"));
 const TEXEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_texel.dxil"));
 const PANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_pane.dxil"));
@@ -365,8 +365,12 @@ impl State {
             }
             let (texture, format_in) = enhanced.as_ref().map_or((&picture.resource, source), |(t, f)| (t, *f));
             if due.is_none() {
-                if framewarp::wants_inputs() {
+                let warp = framewarp::wants_inputs();
+                // Keep sources alive until this list's fence passes, even without a UI plane.
+                if warp || dlss != 0 || bare.is_some() {
                     flight.copies = inputs.as_ref().map(|i| i.copies.clone());
+                }
+                if warp {
                     warped = flight.warp.get_or_insert_with(Default::default).record(
                         &self.device, &self.queue, &list, texture,
                         if enhanced.is_some() { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_COMMON },
@@ -384,7 +388,7 @@ impl State {
             if due.is_none() && let (Some((target, rtv)), Some(input)) = (&bare, &inputs) {
                 // Use a typed, separate picture even with no interface. The title's own
                 // texture can be typeless and rests in COMMON, outside our barriers.
-                flight.inputs = Some((input.copies.clone(), target.clone()));
+                flight.bare = Some(target.clone());
                 unsafe {
                     framegen::Bare::begins(&list, target);
                     self.pass.draw(&self.device, &list, 2 * n as u32, *rtv, size, format, &scene)?;
@@ -482,6 +486,12 @@ impl State {
             {
                 passes.next_frame(&list);
             }
+            if dlss != 0 {
+                // Streamline appends copies after the last input write, before fly closes the list.
+                sample = framegen::present(
+                    number, dlss, inputs.as_ref().map(|i| (i, &list)), flight.bare.as_ref(), warped.field.as_ref(), size, BUFFERS,
+                );
+            }
             self.air.fly(n, &self.queue)?;
             if generated.is_some() {
                 let first = Instant::now();
@@ -521,11 +531,6 @@ impl State {
             }
             break n;
         };
-        // A later F10 edit cannot revoke this frame's loan to the proxy.
-        let tagged_field = warped.field.is_some();
-        if dlss != 0 {
-            sample = framegen::present(number, dlss, inputs, bare.map(|(t, _)| t), warped.field, size, BUFFERS);
-        }
         if let Some(intel) = &mut chain.intel {
             intel.before_present()?;
         }
@@ -537,9 +542,8 @@ impl State {
         if let Some(amd) = &mut chain.amd {
             shown = amd.after_present();
         }
-        // A tagged field can be consumed by the proxy during Present, after
-        // the drawing list's signal. Retire that flight behind both uses.
-        let retired = if tagged_field {
+        // Keep the warp slot through the proxy's Present even if F10 changes mid-frame.
+        let retired = if warped.field.is_some() {
             self.air.n += 1;
             self.air.all[n].until = self.air.n;
             // SAFETY: the same queue, monotonically increasing Air fence.
@@ -856,7 +860,7 @@ struct Flight {
     until: u64,
     pictures: Vec<Arc<Tex>>,
     readbacks: [Option<Readback>; 2],
-    inputs: Option<(Arc<framegen::Copies>, ID3D12Resource)>,
+    bare: Option<ID3D12Resource>,
     fsr: Option<fsrfg::Held>,
     nr: Option<nr::Held>,
     warp: Option<framewarp::Slot>,
@@ -948,7 +952,7 @@ impl Air {
                     (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
                 };
                 self.all.push(Flight { warp: None, copies: None, nr: None, allocator, list, open: false, until: 0, pictures: Vec::new(),
-                    readbacks: [None, None], inputs: None, fsr: None });
+                    readbacks: [None, None], bare: None, fsr: None });
                 self.all.len() - 1
             }
         };
@@ -957,7 +961,7 @@ impl Air {
         f.copies = None;
         f.pictures.clear();
         f.readbacks = [None, None];
-        f.inputs = None;
+        f.bare = None;
         f.fsr = None;
         f.nr = None;
         // SAFETY: the card is through with both.
