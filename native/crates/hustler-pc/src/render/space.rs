@@ -282,6 +282,21 @@ impl FreeTiles {
 /// A granule of a window: its step, how many granules the window begins earlier, and the number in it.
 type Place = (u32, u8, u32);
 
+/// Contiguous CPU-only ordinary memory allocated at `a.cpu + card` via `VirtualAlloc`.
+struct VirtualMem(*mut std::ffi::c_void);
+
+// SAFETY: process-owned committed virtual memory whose lifetime is tied to `Arena`.
+unsafe impl Send for VirtualMem {}
+// SAFETY: as above.
+unsafe impl Sync for VirtualMem {}
+
+impl Drop for VirtualMem {
+    fn drop(&mut self) {
+        // SAFETY: base pointer returned by `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT, ...)`.
+        let _ = unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+    }
+}
+
 /// The block the engine writes its frames' data into, in one piece for the processor: the arena, and the frame heaps behind it.
 struct Arena {
     /// Where the processor sees it.
@@ -294,8 +309,10 @@ struct Arena {
     short: u64,
     /// How much from its beginning on is memory of the card, which the processor writes in place.
     on_card: u64,
-    /// The rest, which the processor reads too.
+    /// The rest, which the processor reads too. (Declared before `_ordinary` so `Cached` drops first.)
     cached: Option<Cached>,
+    /// Contiguous CPU-only ordinary tail placed behind the card heap via `VirtualAlloc`, when used.
+    _ordinary: Option<VirtualMem>,
 }
 
 /// Retired addresses and the unused tail, in granules. A fragmented reservation can have
@@ -803,6 +820,40 @@ impl Second {
             gone += u64::from(count);
         }
         gone
+    }
+}
+
+/// Finds indices `(card_idx, own_idx)` of any two heaps whose CPU mappings are
+/// contiguous (`cpu(&owns[own_idx]) == cpu(&cards[card_idx]) + card`),
+/// covering bottom-up, top-down, and gap-filling OS virtual-address allocators alike.
+fn find_contiguous_pair<T>(cards: &[T], owns: &[T], card: usize, cpu: impl Fn(&T) -> usize) -> Option<(usize, usize)> {
+    for (ci, a) in cards.iter().enumerate() {
+        let Some(want) = cpu(a).checked_add(card) else { continue };
+        if let Some(oi) = owns.iter().position(|b| cpu(b) == want) {
+            return Some((ci, oi));
+        }
+    }
+    None
+}
+
+/// Holds candidate heaps during [`Space::in_a_row`] / [`Space::in_a_row_virtual`] so unmatched heaps
+/// always release their `counts.heaps` accounting even on an allocation error.
+struct TriedHeaps<'a, H = Heap> {
+    cards: Vec<H>,
+    owns: Vec<H>,
+    card: u64,
+    own: u64,
+    total: &'a AtomicU64,
+}
+
+impl<H> Drop for TriedHeaps<'_, H> {
+    fn drop(&mut self) {
+        let bytes = self.cards.len() as u64 * self.card + self.owns.len() as u64 * self.own;
+        self.cards.clear();
+        self.owns.clear();
+        if bytes != 0 {
+            self.total.fetch_sub(bytes, Relaxed);
+        }
     }
 }
 
@@ -1766,18 +1817,34 @@ impl Space {
         if (from..to).any(|g| b.places.contains_key(&g)) || self.arena.get().is_some() {
             return Err("something lies in the arena already".into());
         }
-        // (The tile both kinds share is of the second. What is over a round size is ordinary memory that the card reads in place: behind a heap of
-        // an odd size no other ever lies in a row, and the engine need not say when it is done with what the processor only writes.)
-        let card = if read >= len { tiles } else { read / ROUND * (ROUND / GRANULE) };
-        let own = tiles - card;
-        // (None where all of it is the card's, whose last tile need not be full.)
-        let over = if read >= len { 0 } else { read / GRANULE - card };
-        let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
+        // When ReBAR is active (`twins.is_none()`), place the CPU-only ordinary tail directly at
+        // `a.cpu + exact_card * GRANULE` via `VirtualAlloc` (64 KiB granularity, so `over == 0`
+        // even when `read` is not a multiple of `ROUND`). This avoids WDDM BAR1-vs-L0 VA pool
+        // segregation and saves the D3D12 L0 heap for the ordinary tail. If `VirtualAlloc` fails
+        // or `twins.is_some()`, fall back to the `ROUND`-aligned two-heap `in_a_row` path.
+        let exact_card = if read >= len { tiles } else { read / GRANULE };
+        let exact_own = tiles - exact_card;
+        let ((card, own, over), heaps, virtual_ordinary) =
+            if exact_card != 0 && exact_own != 0 && self.mapper.twins.is_none() {
+                if let Some((card_heap, mem)) = self.in_a_row_virtual(exact_card * GRANULE, exact_own * GRANULE)? {
+                    ((exact_card, exact_own, 0), vec![(exact_card * GRANULE, card_heap)], Some(mem))
+                } else {
+                    let round_card = read / ROUND * (ROUND / GRANULE);
+                    let round_own = tiles - round_card;
+                    let round_over = read / GRANULE - round_card;
+                    ((round_card, round_own, round_over), self.in_a_row(round_card * GRANULE, round_own * GRANULE)?, None)
+                }
+            } else {
+                let round_card = if read >= len { tiles } else { read / ROUND * (ROUND / GRANULE) };
+                let round_own = tiles - round_card;
+                let round_over = if read >= len { 0 } else { read / GRANULE - round_card };
+                ((round_card, round_own, round_over), self.in_a_row(round_card * GRANULE, round_own * GRANULE)?, None)
+            };
         let cpu = heaps[0].1.cpu;
-        let on_card = if heaps.len() == 2 || own == 0 { card * GRANULE } else { 0 };
+        let on_card = if heaps.len() == 2 || virtual_ordinary.is_some() || own == 0 { card * GRANULE } else { 0 };
         let (at, bytes) = (cpu + (card * GRANULE) as usize, (own * GRANULE) as usize);
         let copy = (own != 0).then(|| if self.mapper.twins.is_some() { self.on_card(own * GRANULE, D3D12_HEAP_FLAG_NONE) } else { self.heap(own * GRANULE) }).transpose()?;
-        // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
+        // SAFETY: two mappings that stay (below), on 64 KiB each; new D3D12 heaps and `VirtualAlloc` memory are zeroed.
         let cached = copy.as_ref().map(|c| unsafe {
             match &self.mapper.twins {
                 Some(twins) => {
@@ -1795,6 +1862,7 @@ impl Space {
         let second = b.heaps.len() as u32;
         b.heaps.extend(copy.map(Tiles::whole));
         let mut runs = Vec::new();
+        debug_assert!(virtual_ordinary.is_none() || over == 0);
         // (From which heap, for which tile on, from which of the heap's on, how many.)
         let parts = [(first, 0, 0, card), (ordinary, card, before, over), (second, card + over, over, own - over)];
         for (heap, tile, at, count) in parts.into_iter().filter(|(.., count)| *count != 0) {
@@ -1811,7 +1879,7 @@ impl Space {
         }
         drop(b);
         let short = self.short(address, named).unwrap_or(0);
-        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached });
+        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached, _ordinary: virtual_ordinary });
         Ok(cpu)
     }
 
@@ -1933,6 +2001,46 @@ impl Space {
         place(n)
     }
 
+    /// Allocates a `card`-byte upload heap and places `own` bytes of zero-initialized CPU-only
+    /// ordinary memory immediately behind it at `a.cpu + card` via `VirtualAlloc`. Unmatched card
+    /// heaps are held until return so cached WDDM slots are stepped past into free VA space.
+    fn in_a_row_virtual(&self, card: u64, own: u64) -> Result<Option<(Heap, VirtualMem)>, String> {
+        if card == 0 || own == 0 {
+            return Ok(None);
+        }
+        let mut tried = TriedHeaps { cards: Vec::new(), owns: Vec::new(), card, own: 0, total: &self.counts.heaps };
+        let card_usize = usize::try_from(card).map_err(|_| "arena card size overflows usize".to_owned())?;
+        let own_usize = usize::try_from(own).map_err(|_| "arena ordinary size overflows usize".to_owned())?;
+        for attempt in 0..64u64 {
+            if (attempt + 1).saturating_mul(card.saturating_add(own)) > TRIED {
+                break;
+            }
+            let a = match self.heap(card) {
+                Ok(a) => a,
+                Err(_) if !tried.cards.is_empty() => break,
+                Err(why) => return Err(why),
+            };
+            if let Some(next) = a.cpu.checked_add(card_usize) {
+                // SAFETY: reserving and committing fresh zeroed ordinary memory at exact address `next`.
+                let ptr = unsafe { VirtualAlloc(Some(next as *const _), own_usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                if !ptr.is_null() {
+                    if ptr as usize == next {
+                        // Fault physical pages once at startup so the first frames avoid minor page faults.
+                        for off in (0..own_usize).step_by(4096) {
+                            // SAFETY: `ptr` is freshly committed `PAGE_READWRITE` memory of `own_usize` bytes.
+                            unsafe { ptr.cast::<u8>().add(off).write_volatile(0) };
+                        }
+                        return Ok(Some((a, VirtualMem(ptr))));
+                    }
+                    // SAFETY: unexpected address; release immediately.
+                    let _ = unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+                }
+            }
+            tried.cards.push(a);
+        }
+        Ok(None)
+    }
+
     /// Memory of the card and ordinary memory behind it, in one piece for the processor. (Heaps made one after the other are mapped so unless
     /// something else is mapped in between.) Else ordinary memory for all of it: slower for the card, and right.
     fn in_a_row(&self, card: u64, own: u64) -> Result<Vec<(u64, Heap)>, String> {
@@ -1946,17 +2054,31 @@ impl Space {
             return Ok(vec![(card, self.heap(card)?)]);
         }
         if card != 0 {
-            // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
-            let (mut others, mut found) = (Vec::new(), None);
-            while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
-                let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
-                if b.cpu == a.cpu + card as usize {
+            // Keep unmatched heaps alive until the end so they fill VA holes, and match any
+            // `(card, own)` pair across iterations (handling both bottom-up and top-down VA maps).
+            let mut tried = TriedHeaps { cards: Vec::new(), owns: Vec::new(), card, own, total: &self.counts.heaps };
+            let card_usize = card as usize;
+            let mut found = None;
+            for attempt in 0..64u64 {
+                if (attempt + 1) * (card + own) > TRIED {
+                    break;
+                }
+                tried.cards.push(self.heap(card)?);
+                if let Some((ci, oi)) = find_contiguous_pair(&tried.cards, &tried.owns, card_usize, |h| h.cpu) {
+                    let a = tried.cards.swap_remove(ci);
+                    let b = tried.owns.swap_remove(oi);
                     found = Some(vec![(card, a), (own, b)]);
                     break;
                 }
-                others.push((a, b));
+                tried.owns.push(self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
+                if let Some((ci, oi)) = find_contiguous_pair(&tried.cards, &tried.owns, card_usize, |h| h.cpu) {
+                    let a = tried.cards.swap_remove(ci);
+                    let b = tried.owns.swap_remove(oi);
+                    found = Some(vec![(card, a), (own, b)]);
+                    break;
+                }
             }
-            self.counts.heaps.fetch_sub(others.len() as u64 * (card + own), Relaxed);
+            drop(tried);
             if let Some(found) = found {
                 return Ok(found);
             }
@@ -2724,6 +2846,96 @@ mod tests {
     }
 
     #[test]
+    fn find_contiguous_pair_matches_bottom_up_top_down_and_interleaved_va_layouts() {
+        let card = 124usize << 20;
+        let own = 104usize << 20;
+        let base = 0x2000_0000_0000usize;
+        let id = |x: &usize| *x;
+        // Empty owns (attempt 0 after cards.push) and reversed [own][card] adjacency do not match.
+        assert_eq!(find_contiguous_pair(&[base], &[], card, id), None);
+        assert_eq!(find_contiguous_pair(&[base], &[base - own], card, id), None);
+        // Bottom-up: a0 followed immediately by b0.
+        assert_eq!(find_contiguous_pair(&[base], &[base + card], card, id), Some((0, 0)));
+        // Top-down: a0 at base, b0 below a0, a1 below b0 -> a1 + card == b0.
+        let b0 = base - own;
+        let a1 = b0 - card;
+        assert_eq!(find_contiguous_pair(&[base, a1], &[b0], card, id), Some((1, 0)));
+        // Interleaved across holes: b1 lands immediately after earlier a0.
+        assert_eq!(find_contiguous_pair(&[base, base + 0x5000_0000], &[base + 0x9000_0000, base + card], card, id), Some((0, 1)));
+        // Non-contiguous returns None; overflow does not panic.
+        assert_eq!(find_contiguous_pair(&[base, usize::MAX - 16], &[base + card + 65536], card, id), None);
+    }
+
+    #[test]
+    fn tried_heaps_drop_subtracts_unmatched_bytes_on_early_exit() {
+        let total = AtomicU64::new(300);
+        // Asymmetric early-exit case (2 cards + 1 own left when second `own` allocation fails): subtracts 2*100 + 1*50 = 250.
+        {
+            let _tried = TriedHeaps { cards: vec![(), ()], owns: vec![()], card: 100, own: 50, total: &total };
+        }
+        assert_eq!(total.load(Relaxed), 50);
+        // Post-swap_remove match case: 1 unmatched card left subtracts 100 -> 150.
+        total.store(250, Relaxed);
+        {
+            let mut tried = TriedHeaps { cards: vec![(), ()], owns: vec![()], card: 100, own: 50, total: &total };
+            let _ = tried.cards.swap_remove(1);
+            let _ = tried.owns.swap_remove(0);
+        }
+        assert_eq!(total.load(Relaxed), 150);
+        // Empty drop is a no-op.
+        {
+            let _tried: TriedHeaps<'_, ()> = TriedHeaps { cards: Vec::new(), owns: Vec::new(), card: 100, own: 50, total: &total };
+        }
+        assert_eq!(total.load(Relaxed), 150);
+    }
+
+    #[test]
+    fn in_a_row_succeeds_at_real_arena_sizes_and_balances_heap_accounting() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let (card, own) = (124u64 << 20, 104u64 << 20);
+        let local_before = space.counts.buffers.bytes();
+        // Verify `in_a_row_virtual` succeeds deterministically across 12 consecutive rounds
+        // (including both round 124 MiB and odd 124 MiB + 64..448 KiB real-game sizes, stepping
+        // past cached WDDM heap slots) with balanced heap/local accounting.
+        if space.mapper.twins.is_none() {
+            for (round, extra) in [0, GRANULE, 7 * GRANULE, 0, GRANULE, 0, 7 * GRANULE, 0, GRANULE, 0, 7 * GRANULE, 0].into_iter().enumerate() {
+                let c_sz = card + extra;
+                let before = space.counts.heaps.load(Relaxed);
+                let (a, mem) = space.in_a_row_virtual(c_sz, own).expect("in_a_row_virtual").expect("contiguous virtual tail");
+                assert_eq!(space.counts.heaps.load(Relaxed), before + c_sz, "virtual round {round} heap accounting");
+                assert_eq!(mem.0 as usize, a.cpu + c_sz as usize, "virtual round {round} exact contiguity");
+                assert_eq!(a.on_card, in_place(&gpu.device), "virtual round {round} on_card matches in_place");
+                drop(mem);
+                drop(a);
+                space.counts.heaps.fetch_sub(c_sz, Relaxed);
+                assert_eq!(space.counts.buffers.bytes(), local_before, "virtual round {round} local allocation leaked");
+            }
+        }
+        for round in 0..4 {
+            let before = space.counts.heaps.load(Relaxed);
+            let heaps = space.in_a_row(card, own).expect("in_a_row");
+            assert_eq!(space.counts.heaps.load(Relaxed), before + card + own, "round {round} heap accounting");
+            match heaps.as_slice() {
+                [(c_len, c), (o_len, o)] => {
+                    assert_eq!((*c_len, *o_len, c.bytes, o.bytes), (card, own, card, own));
+                    assert_eq!(o.cpu, c.cpu + card as usize, "round {round} contiguous cpu mapping");
+                }
+                [(all_len, h)] => {
+                    assert_eq!((*all_len, h.bytes), (card + own, card + own));
+                    assert!(!h.on_card, "round {round} fallback heap must be ordinary memory");
+                }
+                other => panic!("round {round}: unexpected heap count {}", other.len()),
+            }
+            drop(heaps);
+            space.counts.heaps.fetch_sub(card + own, Relaxed);
+            assert_eq!(space.counts.buffers.bytes(), local_before, "round {round} local allocation leaked");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
     fn the_arena_is_the_cards_memory_in_one_piece() {
         let _card_test = crate::d3d::tests::one_at_a_time();
         let Some(gpu) = Gpu::get() else { return };
@@ -2738,7 +2950,9 @@ mod tests {
         }
         assert_eq!(space.known_bytes(address, 0), Some((space.va(address), address)));
         // The arena, and the card's copy of what the processor reads too. (What was tried until two heaps lay in a row is gone.)
-        assert_eq!(space.counts.heaps.load(Relaxed), len + (116 << 17));
+        // With `in_a_row_virtual` on ReBAR (`over == 0`), the ordinary tail is CPU-only `VirtualAlloc` memory rather than a D3D12 heap.
+        let expected_heaps = if space.arena.get().is_some_and(|a| a._ordinary.is_some()) { len } else { len + (116 << 17) };
+        assert_eq!(space.counts.heaps.load(Relaxed), expected_heaps);
         for (at, n) in [(address - 1, 1), (address + len - 16, 17), (0, 64), (u64::MAX - 31, 64)] {
             assert_eq!(space.known_bytes(at, n), None);
         }
@@ -2795,8 +3009,10 @@ mod tests {
         for (len, read) in [((124 << 20) + GRANULE + (104 << 20), (124 << 20) + GRANULE), (228 << 20, (124 << 20) + 7 * GRANULE + 5000)] {
             let space = Space::new(&gpu.device).expect("the space");
             let cpu = space.arena(address, len, 40 << 17, read).expect("the arena");
-            assert_eq!(space.arena.get().map(|b| b.on_card), Some(124 << 20), "the two heaps do not lie in a row");
-            let (own, seam) = (cpu + (124 << 20) - BEFORE, address + (124 << 20) - BEFORE as u64);
+            let exact_card = read / GRANULE * GRANULE;
+            let expected_on_card = if space.arena.get().is_some_and(|a| a._ordinary.is_some()) { exact_card } else { 124 << 20 };
+            assert_eq!(space.arena.get().map(|b| b.on_card), Some(expected_on_card), "the two heaps do not lie in a row");
+            let (own, seam) = (cpu + expected_on_card as usize - BEFORE, address + expected_on_card - BEFORE as u64);
             // SAFETY: inside the arena's mapping.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), own as *mut u8, 200_000) };
             // SAFETY: as above, and nobody writes there.
@@ -2805,7 +3021,7 @@ mod tests {
             assert!(gpu.read_buffer(window, at, 200_000) == bytes[..200_000], "the card read something else over the seam");
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(bytes[9..].as_ptr(), own as *mut u8, 200_000) };
-            let at_once = BEFORE + (read / GRANULE * GRANULE - (124 << 20)) as usize;
+            let at_once = BEFORE + (exact_card - expected_on_card) as usize;
             let now = gpu.read_buffer(window, at, at_once.min(200_000) as u64);
             assert!(now == bytes[9..9 + now.len()], "the card waits for a word about what the processor only writes");
         }
