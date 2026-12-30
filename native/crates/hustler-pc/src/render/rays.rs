@@ -15,6 +15,7 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
+use std::collections::VecDeque;
 use std::hash::Hasher;
 use std::ops::Not;
 use std::sync::atomic::{
@@ -292,15 +293,41 @@ impl Built {
     }
 }
 
+/// A file entry carries its record between tables. The unpack call can also identify a copy by its packed source.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FileOwner {
+    pub record: usize,
+    pub source: u64,
+}
+
+impl FileOwner {
+    fn matches(self, other: Self) -> bool {
+        self.record == other.record || (self.source != 0 && self.source == other.source)
+    }
+}
+
 /// Memory of one structure.
 #[derive(Clone, Copy, Debug, Default)]
-struct Taken {
-    len: u64,
+pub(super) struct Taken {
+    /// The same address can be dealt out again while another context prepares its build.
+    generation: u64,
+    pub(super) len: u64,
+    /// The file's geometry record, independent of the table slot carrying the entry.
+    file: Option<FileOwner>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
-    built: Option<Built>,
+    pub(super) built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+}
+
+/// Recent file registrations and releases, including the addresses before the entry was rewritten.
+struct FileEvent {
+    frame: u64,
+    what: &'static str,
+    file: FileOwner,
+    original: u64,
+    to: u64,
 }
 
 /// Programs of ours that run for builds.
@@ -337,6 +364,9 @@ pub(crate) struct Counts {
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
+    missing_files: AtomicU64,
+    missing_builds: AtomicU64,
+    recovered: AtomicU64,
     /// Peak materials and new file structures since the last line.
     materials: AtomicU64,
     files_new: AtomicU64,
@@ -376,6 +406,7 @@ pub(crate) struct Rays {
     frame: AtomicU64,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    files: Mutex<VecDeque<FileEvent>>,
     pub(super) counts: Counts,
 }
 
@@ -534,6 +565,7 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             past: Mutex::default(),
+            files: Mutex::default(),
             counts: Counts::default(),
         })
     }
@@ -565,12 +597,12 @@ impl Rays {
         self.generation.load(Acquire)
     }
 
-    /// Single-lookup query for both whether a structure is built and its `beside` pool offset.
+    /// Single-lookup query for both whether rays can be traced into a structure (as [`Self::traceable`]) and its `beside` pool offset.
     pub(super) fn bound(&self, address: u64) -> Option<(bool, Option<u64>)> {
         if !self.holds(address) {
             return None;
         }
-        self.taken_read().get(&(address - self.structures.va)).map(|t| (t.built.is_some(), t.beside.map(|(place, _)| place)))
+        self.taken_read().get(&(address - self.structures.va)).map(|t| (matches!(t.built, Some(Built { top: true, .. })), t.beside.map(|(place, _)| place)))
     }
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
@@ -615,13 +647,17 @@ impl Rays {
 
     /// Memory for a structure: its address.
     pub(crate) fn take(&self, bytes: u64) -> Option<u64> {
+        self.take_for(bytes, None)
+    }
+
+    pub(super) fn take_for(&self, bytes: u64, file: Option<FileOwner>) -> Option<u64> {
         match self.structures.take(bytes) {
             Ok(at) => {
-                self.counts.taken.fetch_add(1, Relaxed);
+                let generation = self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
                 {
                     let mut taken = self.taken_write();
-                    taken.insert(at, Taken { len: bytes, ..Default::default() });
+                    taken.insert(at, Taken { generation, len: bytes, file, ..Default::default() });
                     self.generation.fetch_add(1, Release);
                 }
                 Some(self.structures.va + at)
@@ -646,18 +682,19 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
+        let stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
+        if !at.is_multiple_of(ALIGN) || !stretches.iter().any(|&(base, len)| bytes <= len && at.wrapping_sub(base) <= len - bytes) {
+            return false;
+        }
         if self.structures.back(at, bytes).is_err() {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
         }
-        self.counts.taken.fetch_add(1, Relaxed);
+        let generation = self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
-        let before = {
-            let mut taken = self.taken_write();
-            let before = taken.insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
-            self.generation.fetch_add(1, Release);
-            before
-        };
+        let mut taken = self.taken_write();
+        let before = taken.insert(at, Taken { generation, len: bytes, dealt: true, ..Default::default() });
+        self.generation.fetch_add(1, Release);
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
@@ -668,42 +705,91 @@ impl Rays {
     /// The engine gives an address back (`why`: for whoever looks at it later). `true`: it was ours to deal out, and nobody else has to hear
     /// of it.
     pub(crate) fn given_back(&self, address: u64, why: &'static str) -> bool {
+        self.release(address, why, false)
+    }
+
+    /// Both file callbacks carry only an address. As with heap frees, the engine must finish them before the delay for reuse expires.
+    pub(super) fn file_back(&self, address: u64, why: &'static str) -> bool {
+        self.release(address, why, true)
+    }
+
+    fn release(&self, address: u64, why: &'static str, file: bool) -> bool {
         if !self.holds(address) {
             return false;
         }
         let at = address - self.structures.va;
-        self.notes(why, at, 0);
         let now = self.frame.load(Relaxed);
-        // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
-        let gone = {
-            let mut taken = self.taken_write();
-            let gone = taken.remove(&at);
-            if gone.is_some() {
-                self.generation.fetch_add(1, Release);
+        // The first piece and its stretch have the same address. Serialize the decision with piece(), in the same lock order.
+        let stretches = (!file).then(|| self.dealt.lock().unwrap_or_else(|e| e.into_inner()));
+        // A stale callback must neither retire a different kind of allocation nor pass a GPU address to the engine.
+        let mut taken = self.taken_write();
+        if let std::collections::hash_map::Entry::Occupied(entry) = taken.entry(at) {
+            if entry.get().file.is_some() != file {
+                return true;
             }
-            gone
-        };
-        if let Some(t) = gone {
+            let t = entry.remove();
+            self.generation.fetch_add(1, Release);
+            self.notes(why, at, 0);
+            if let Some(owner) = t.file {
+                self.file_event(why, owner, 0, address);
+            }
             self.leaves(at, &t, now);
             return !t.dealt;
         }
-        let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut stretches) = stretches else { return true };
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
+            self.notes(why, at, 0);
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = {
-                let mut taken = self.taken_write();
-                let left: Vec<_> = taken.extract_if(|a, _| (at..at + bytes).contains(a)).collect();
-                if !left.is_empty() {
-                    self.generation.fetch_add(1, Release);
-                }
-                left
-            };
-            left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
+            for (place, t) in taken.extract_if(|a, _| (at..at + bytes).contains(a)) {
+                self.generation.fetch_add(1, Release);
+                self.leaves(place, &t, now);
+            }
             self.structures.leave_bare(at, bytes, now);
             return true;
         }
         // (A piece nobody told us of is the engine's own to give back.)
         !stretches.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
+    }
+
+    pub(super) fn file_event(&self, what: &'static str, file: FileOwner, original: u64, to: u64) {
+        if to != 0 && self.holds(original) && self.counts.recovered.fetch_add(1, Relaxed) < 6 {
+            tracing::info!(
+                "PC renderer: reassigned ray destination {original:#x} to {to:#x}, {file:x?}, reserved {:#x}..{:#x}",
+                self.structures.va, self.structures.va + SPAN
+            );
+        }
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if files.len() == 1024 {
+            files.pop_front();
+        }
+        files.push_back(FileEvent { frame: self.frame.load(Relaxed), what, file, original, to });
+    }
+
+    /// Sample file and ordinary misses separately. Keep the original aggregate warning comparable across builds.
+    pub(super) fn missing(&self, to: u64, file: Option<FileOwner>, top: bool, again: bool) {
+        let count = if file.is_some() { &self.counts.missing_files } else { &self.counts.missing_builds };
+        if count.fetch_add(1, Relaxed) >= 6 {
+            return;
+        }
+        let start = self.structures.va;
+        let live = self.taken_write().get(&to.wrapping_sub(start)).map(|t| t.file);
+        let reason = match to {
+            0 => "null",
+            _ if !self.holds(to) => "outside",
+            _ if live.is_some() => "different owner",
+            _ => "unregistered",
+        };
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let history: Vec<_> = files.iter().rev()
+            .filter(|e| e.to == to || e.original == to || file.is_some_and(|f| f.matches(e.file)))
+            .take(4)
+            .map(|e| (e.frame, e.what, e.file.record, e.file.source, e.original, e.to))
+            .collect();
+        tracing::info!(
+            "PC renderer: missing ray destination {to:#x} ({reason}), frame {}, requested {file:x?}, live {live:x?}, top {top}, update {again}, \
+             reserved {start:#x}..{:#x}, recent (frame, event, record, source, original, destination) {history:x?}",
+            self.frame.load(Relaxed), start + SPAN
+        );
     }
 
     fn notes(&self, what: &'static str, at: u64, number: u64) {
@@ -738,25 +824,38 @@ impl Rays {
 
     /// How much memory a structure's address has, and what was built there.
     pub(super) fn at(&self, address: u64) -> Option<(u64, Option<Built>)> {
+        self.at_for(address, None).map(|t| (t.len, t.built))
+    }
+
+    /// An unpack must still name the exact start allocated to this file's record.
+    pub(super) fn at_for(&self, address: u64, file: Option<FileOwner>) -> Option<Taken> {
         if !self.holds(address) {
             return None;
         }
-        self.taken_read().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+        self.taken_read().get(&(address - self.structures.va))
+            .filter(|t| file.is_none_or(|f| t.file.is_some_and(|owner| f.matches(owner))))
+            .copied()
     }
 
-    /// Where a view of the structure at `address` leads: there if one is built, else to one with nothing in it.
+    /// A trace target must be a built top level. A reused address may now hold geometry.
+    pub(super) fn traceable(&self, address: u64) -> bool {
+        matches!(self.at(address), Some((_, Some(Built { top: true, .. }))))
+    }
+
+    /// Where a view of the structure at `address` leads.
     pub(super) fn shown(&self, address: u64) -> u64 {
-        if self.at(address).is_some_and(|(_, built)| built.is_some()) { address } else { self.nothing }
+        if self.traceable(address) { address } else { self.nothing }
     }
 
     /// A structure is built at an address from here on. Keep room for more instances on the next top-level build.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64) -> u32 {
+    /// `None` if the allocation changed during preparation. Never publish the old build into its replacement.
+    pub(super) fn built(&self, address: u64, target: &Taken, built: Built, beside: u64) -> Option<u32> {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
-        self.notes("built", at, built.flags.into());
         let mut taken = self.taken_write();
-        let Some(t) = taken.get_mut(&at) else { return NOWHERE };
+        let t = taken.get_mut(&at).filter(|t| t.generation == target.generation)?;
+        self.notes("built", at, built.flags.into());
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
             self.pool.leave(place, bytes, now);
@@ -770,7 +869,7 @@ impl Rays {
         let place = t.beside.map(|(place, _)| place as u32);
         self.places.put((at / ALIGN) as u32, built.instance_place(place));
         self.generation.fetch_add(1, Release);
-        place.unwrap_or(NOWHERE)
+        Some(place.unwrap_or(NOWHERE))
     }
 
     /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
@@ -855,7 +954,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; at most in a frame since the last line: \
+             {} sizes asked, {} taken, {} given back, {} without memory; missing ray destinations: {} file, {} other; {} reassigned; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted",
             n(&c.built),
             n(&c.of_files),
@@ -876,6 +975,9 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
+            n(&c.missing_files),
+            n(&c.missing_builds),
+            n(&c.recovered),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),

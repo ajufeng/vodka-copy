@@ -73,7 +73,8 @@ struct Job {
     again: bool,
     /// The engine's buffer that takes the size it can be made smaller to (0: none).
     size_to: usize,
-    of_file: bool,
+    /// Geometry record of a file being unpacked, used only as an identity.
+    file: Option<rays::FileOwner>,
 }
 
 /// One of our programs, with what it reads and writes.
@@ -181,7 +182,7 @@ impl Recorder {
             // SAFETY: the caller's.
             let (of, size_to) = unsafe { (get::<Inputs>(record + 0x28), get::<usize>(record + 0x20)) };
             let small = !again && of.kind != TOP && of.flags & ALLOW_COMPACTION != 0;
-            Job { of, to, again, size_to: if small { size_to } else { 0 }, of_file: false }
+            Job { of, to, again, size_to: if small { size_to } else { 0 }, file: None }
         };
         let jobs: Vec<Job> = records.iter().zip(to).enumerate().map(job).collect();
         // SAFETY: the caller's.
@@ -192,11 +193,15 @@ impl Recorder {
     ///
     /// # Safety
     /// As [`Self::build`].
-    pub(crate) unsafe fn unpack(&mut self, to: &[u64], records: &[usize]) {
-        let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
-        // SAFETY: the caller's.
-        let jobs: Vec<Job> =
-            known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
+    pub(crate) unsafe fn unpack(&mut self, from: &[u64], to: &[u64], records: &[usize]) {
+        let jobs: Vec<_> = records.iter().zip(to).enumerate().filter_map(|(i, (&record, &to))| {
+            if record == 0 || to == 0 {
+                return None;
+            }
+            let file = rays::FileOwner { record, source: from.get(i).copied().unwrap_or(0) };
+            // SAFETY: the caller's.
+            Some(Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, file: Some(file) })
+        }).collect();
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
     }
@@ -224,7 +229,9 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    if !source.top {
+                        self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
+                    }
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -286,14 +293,17 @@ impl Recorder {
             let r = self.shared();
             let mut batch = Batch::default();
             for job in jobs {
-                if let Err(why) = self.prepare(&mut batch, job) {
+                let Some(target) = r.rays.at_for(job.to, job.file) else {
+                    r.rays.missing(job.to, job.file, job.of.kind == TOP, job.again);
+                    r.why("a structure without memory of ours");
+                    continue;
+                };
+                if let Err(why) = self.prepare(&mut batch, job, &target) {
                     r.why(&why);
-                    // Rays may come to it nevertheless: then there is nothing in it.
-                    if let Some((room, None)) = r.rays.at(job.to)
-                        && room >= r.rays.least
-                        && job.of.count != 0
-                    {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                    // Only geometry can stand in for an instance. Trace targets already have a safe empty top level.
+                    if job.of.kind != TOP && target.built.is_none() && target.len >= r.rays.least && job.of.count != 0 {
+                        let empty = Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, file: job.file };
+                        let _ = self.prepare(&mut batch, &empty, &target);
                     }
                 }
             }
@@ -359,11 +369,11 @@ impl Recorder {
     }
 
     /// Adds a job to those that can run beside each other. What is in the way of it runs first.
-    unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job) -> Result<(), String> {
+    unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job, target: &rays::Taken) -> Result<(), String> {
         let r = self.shared();
         let all = &r.rays;
-        let (room, before) = all.at(job.to).ok_or("a structure without memory of ours")?;
         let top = job.of.kind == TOP;
+        let (room, before) = (target.len, target.built);
         // SAFETY: the caller's: geometry the engine has described.
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
@@ -408,7 +418,7 @@ impl Recorder {
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, top, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, is, kept);
+        let place = all.built(job.to, target, is, kept).ok_or("a ray destination changed during its build")?;
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -480,7 +490,7 @@ impl Recorder {
         } else {
             if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
             c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
-            c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
+            c.of_files.fetch_add(u64::from(job.file.is_some() && job.of.count != 0), Relaxed);
             c.triangles.fetch_add(triangles.into(), Relaxed);
         }
         Ok(())
