@@ -97,6 +97,7 @@ fn what_is_kept_beside_a_structure_follows_it() {
     let original = r.at_for(a, None).unwrap();
     let built = |at, what, bytes| r.built(at, &r.at_for(at, None).unwrap(), what, bytes).unwrap();
     let first = built(a, is, 5000);
+    assert_eq!(r.shown(a), r.nothing, "geometry cannot be a trace target");
     assert!(first != 0 && first != NOWHERE);
     assert_eq!((place(a), r.beside(a)), (first, Some(first.into())));
     assert_eq!(built(a, is, 4900), first, "the same place as long as it serves");
@@ -109,11 +110,13 @@ fn what_is_kept_beside_a_structure_follows_it() {
     // Reuse the same address for instances. Retain its own lookup data,
     // but a stale reference to this address must no longer name geometry.
     let table = built(b, Built { top: true, ..is }, 4096);
+    assert_eq!(r.shown(b), b);
     assert_ne!(table, NOWHERE);
     assert_eq!((place(b), r.beside(b)), (NOWHERE, Some(table.into())));
     r.made_small(b, a);
     assert_eq!((place(a), r.beside(a)), (NOWHERE, Some(table.into())));
     assert_eq!((built(a, is, 0), place(a)), (NOWHERE, UNKEPT));
+    assert_eq!(r.shown(a), r.nothing, "the address now names geometry again");
     r.given_back(a, "");
     assert_eq!(place(a), NOWHERE);
     r.given_back(b, "");

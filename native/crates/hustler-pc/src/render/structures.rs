@@ -158,7 +158,9 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
+                    if !source.top {
+                        self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
+                    }
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -181,7 +183,7 @@ impl Recorder {
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
-            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => Some(at),
+            Some(at) if r.rays.traceable(at) => Some(at),
             // (Nothing is shown there, or nobody built it.)
             other => {
                 if let Some(at) = other
@@ -227,8 +229,8 @@ impl Recorder {
                 };
                 if let Err(why) = self.prepare(&mut batch, job, &target) {
                     r.why(&why);
-                    // Rays may come to it nevertheless: then there is nothing in it.
-                    if target.built.is_none() && target.len >= r.rays.least && job.of.count != 0 {
+                    // Only geometry can stand in for an instance. Trace targets already have a safe empty top level.
+                    if job.of.kind != TOP && target.built.is_none() && target.len >= r.rays.least && job.of.count != 0 {
                         let empty = Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, file: job.file };
                         let _ = self.prepare(&mut batch, &empty, &target);
                     }

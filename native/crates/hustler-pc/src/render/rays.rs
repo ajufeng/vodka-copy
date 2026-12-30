@@ -784,9 +784,14 @@ impl Rays {
             .copied()
     }
 
-    /// Where a view of the structure at `address` leads: there if one is built, else to one with nothing in it.
+    /// A trace target must be a built top level. A reused address may now hold geometry.
+    pub(super) fn traceable(&self, address: u64) -> bool {
+        matches!(self.at(address), Some((_, Some(Built { top: true, .. }))))
+    }
+
+    /// Where a view of the structure at `address` leads.
     pub(super) fn shown(&self, address: u64) -> u64 {
-        if self.at(address).is_some_and(|(_, built)| built.is_some()) { address } else { self.nothing }
+        if self.traceable(address) { address } else { self.nothing }
     }
 
     /// A structure is built at an address from here on. Keep room for more instances on the next top-level build.

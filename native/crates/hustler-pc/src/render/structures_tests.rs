@@ -286,6 +286,23 @@ fn rays_hit_what_the_engine_described() {
 }
 
 #[test]
+fn a_failed_top_level_never_becomes_an_instance() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(mut s) = Scene::new() else { return };
+    let (record, _) = s.instance_record(&[(0.0, 1, 0); 256]);
+    let rays = &s.d.r.rays;
+    let short = rays.take(rays.least).unwrap();
+    // SAFETY: a valid instance list with room only for an empty geometry.
+    unsafe { s.d.rec.build(&[record], &[short], &[]) };
+    assert_eq!(rays.at(short), Some((rays.least, None)));
+    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure that takes more than its memory"), Some(1));
+    s.show(short);
+    assert_eq!(s.hits(), [MISS; 8]);
+    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure for rays that was not built"), Some(1));
+    s.d.quiet();
+}
+
+#[test]
 fn a_radeon_waits_for_a_structure_to_be_built() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(mut s) = Scene::new() else { return };
