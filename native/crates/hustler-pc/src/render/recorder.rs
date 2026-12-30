@@ -608,6 +608,14 @@ fn far_windows_wait() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_WINDOW_WAIT").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Where the group counts of an indirect dispatch lie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Record {
+    pub(crate) address: u64,
+    /// How far into its buffer that is, if the engine named the buffer and not only an address.
+    pub(crate) offset: Option<u32>,
+}
+
 /// What a draw draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Work {
@@ -1437,7 +1445,8 @@ impl Recorder {
     ///
     /// # Safety
     /// See [`Self::begin`].
-    pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3], indirect: Option<u64>) {
+    pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3], record: Option<Record>) {
+        let indirect = record.map(|record| record.address);
         // SAFETY: the caller's, all the way down.
         unsafe {
             if !self.begin() {
@@ -1498,7 +1507,7 @@ impl Recorder {
                 return;
             }
             // (The water's reflections at full size have a record of their own.)
-            let indirect = indirect.map(|address| self.water_record(pipe, made, address).unwrap_or(address));
+            let indirect = record.map(|record| self.water_record(pipe, made, record).unwrap_or(record.address));
             let list = commands(&self.open);
             self.tracker.emit(list);
             let began = slow::begins();
