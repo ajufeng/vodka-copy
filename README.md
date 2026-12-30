@@ -17,7 +17,7 @@
 >
 > If you opened the fake file: disconnect that PC from the internet, change your passwords from another device, log out everywhere and reinstall Windows.
 
-The original VODKA project has shut down. Vodka Continued goes on from its last version. This is **1.1.6 Beta 1**, a test version. The latest finished version is 1.1.5. It aims for lower and honest memory use, fewer freezes and a correct picture. It takes in all or part of 74 open pull requests for the original, and 289 that the community made for this fork.
+The original VODKA project has shut down. Vodka Continued goes on from its last version. This is **1.1.6 Beta 1**, a test version. The latest finished version is 1.1.5. It aims for lower and honest memory use, fewer freezes and a correct picture. It takes in all or part of 74 open pull requests for the original, and 288 that the community made for this fork.
 
 > [!IMPORTANT]
 > **Tested on one PC only**, with an RTX 4070 SUPER. Other graphics cards, Linux and most settings were checked by automated tests and by reading the code only. Back up your saves before you try it, and see [Good to know](#good-to-know).
