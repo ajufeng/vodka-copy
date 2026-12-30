@@ -1097,10 +1097,11 @@ impl Shared {
         if made.went.swap(false, Ordering::AcqRel) {
             self.again.fetch_add(1, Ordering::AcqRel);
         }
-        made.finish(result);
+        // (Before whoever waits for it is woken: they may count on it being there.)
         if there {
             lock(&self.there).push(made.clone());
         }
+        made.finish(result);
     }
 }
 
@@ -2169,6 +2170,26 @@ pub(crate) mod tests {
         assert!(pipelines.get(&with_mask(1000), false).wait(Duration::from_secs(20)).is_some());
         assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
         assert_eq!(pipelines.stats().made, 201);
+    }
+
+    #[test]
+    fn whoever_waits_is_woken_only_once_it_is_listed() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let (Some(device), Some(pack)) = (device(), small_pack("listed")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap();
+        let long = Duration::from_secs(20);
+        // The thread that makes it cannot list it as long as this is held.
+        let there = lock(&pipelines.shared.there);
+        let made = pipelines.prepare(&described(V_TRIANGLE, None, depth_alone()), false);
+        let began = Instant::now();
+        while pipelines.stats().made == 0 && began.elapsed() < long {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pipelines.stats().made, 1);
+        assert!(made.wait(Duration::from_millis(200)).is_none());
+        drop(there);
+        assert!(made.wait(long).is_some());
+        assert_eq!(lock(&pipelines.shared.there).len(), 1);
     }
 
     #[test]
