@@ -143,7 +143,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     // Keep only what Programs::ahead will use. Leave the choice to it if an override overflows.
     let limit = most.checked_mul(3).map_or(usize::MAX, |n| n / 4);
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref(), limit);
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
+    let pack = Arc::new(Pack::for_device(&places.programs, &device)?);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
     // SAFETY: the verified title has not started. The device and frame
     // reset hook are known now. Validate the pack before any filter change.
