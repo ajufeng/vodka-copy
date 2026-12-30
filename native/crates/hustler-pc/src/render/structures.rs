@@ -238,28 +238,28 @@ impl Recorder {
         }
     }
 
-    /// The structure an entry of a table names. One that was never built is one with nothing in it, or `None` where the card may hang in that
-    /// ([`Rays::waits_for_built`](super::super::rays::Rays)).
+    /// The structure an entry of a table names, together with its `beside` pool offset. One that was never built is one with nothing in it,
+    /// or `None` where the card may hang in that ([`Rays::waits_for_built`](super::super::rays::Rays)).
     ///
     /// # Safety
     /// As [`Recorder::begin`].
-    pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> Option<u64> {
+    pub(super) unsafe fn structure_and_beside(&mut self, n: usize, i: usize, entry: u32) -> Option<(u64, Option<u64>)> {
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
-            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => Some(at),
-            // (Nothing is shown there, or nobody built it.)
-            other => {
-                if let Some(at) = other
-                    && r.rays.on()
-                {
-                    r.why_of("a structure for rays that was not built", || format!("{at:#x}"));
-                    if r.rays.waits_for_built && r.rays.holds(at) {
-                        return None;
+            Some(at) => match self.ray_bound(at) {
+                Some((true, beside)) => Some((at, beside)),
+                _ => {
+                    if r.rays.on() {
+                        r.why_of("a structure for rays that was not built", || format!("{at:#x}"));
+                        if r.rays.waits_for_built && r.rays.holds(at) {
+                            return None;
+                        }
                     }
+                    Some((r.rays.nothing, None))
                 }
-                Some(r.rays.nothing)
-            }
+            },
+            None => Some((r.rays.nothing, None)),
         }
     }
 
