@@ -504,3 +504,34 @@ fn a_thread_follows_the_queues() {
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
     b.quiet();
 }
+
+#[test]
+fn satisfied_wait_coalesces_batches_and_by_card_write_uses_event_wake() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let word = AtomicU64::new(0);
+    let addr = word.as_ptr() as u64;
+    let done: Arc<Word> = Arc::default();
+    b.put(&[9, 0, 0]);
+    // Signal word via CPU (`told`) so the fence is followed and already completed at value 5.
+    word.store(5, Release);
+    b.s.told(addr, 5);
+    let calls_before = b.s.counts.calls[0].load(Relaxed);
+    b.s.go(0, vec![b.copy(false, 0, 1), Order::Wait { address: addr, value: 5 }, b.copy(false, 1, 2)]);
+    b.s.signal(0, &done, 1);
+    b.until("coalesced batch", || done.now() == 1);
+    // The already-satisfied wait must not split ExecuteCommandLists into two calls.
+    assert_eq!(b.s.counts.calls[0].load(Relaxed), calls_before + 1);
+    assert_eq!(b.has(3), [9, 9, 9]);
+
+    // A GPU-written fence (`Order::Write`) arms a completion event without requesting 1 ms polling.
+    let gpu_word = AtomicU64::new(0);
+    let gpu_addr = gpu_word.as_ptr() as u64;
+    b.s.go(0, vec![b.copy(false, 0, 1), Order::Write { address: gpu_addr, value: 7 }]);
+    assert!(b.s.signals.any_late());
+    assert!(!b.s.signals.any_poll_late(), "by_card fence write should be event-driven, not 1 ms polled");
+    b.s.signal(0, &done, 2);
+    b.until("gpu write done", || done.now() == 2 && !b.s.signals.any_late());
+    assert_eq!(gpu_word.load(Relaxed), 7);
+    b.quiet();
+}

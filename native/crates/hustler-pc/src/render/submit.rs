@@ -18,7 +18,7 @@
 //!
 //! A list and its memory are used again when the card is through with their batch. What was used last is used next, so that few are in use. To begin
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -32,6 +32,7 @@ use windows::Win32::System::Threading::{
 use windows::core::Interface;
 
 use super::clock;
+use super::fast::Map;
 use super::files::word;
 use super::labels;
 use super::mapper::Mapper;
@@ -157,6 +158,8 @@ struct Pair {
     scene: Option<Arc<super::framegen::Copies>>,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
+    /// Pre-cast base interface to avoid COM QueryInterface on every submission.
+    cmd_list: ID3D12CommandList,
     kind: usize,
     /// It is begun, and the card is not through with it; and whether it was sent to a queue.
     begun: bool,
@@ -327,30 +330,31 @@ impl Submission {
                         Some(Assets::Raw(work)) => (None, Some(work)),
                         None => (None, None),
                     };
-                    let kind = {
+                    let (kind, cmd_list) = {
                         let pair = &mut lock(&self.pairs)[open.number];
                         pair.sent = true;
                         pair.upscaler = upscaler;
-                        pair.kind
+                        (pair.kind, pair.cmd_list.clone())
                     };
-                    match open.list.cast::<ID3D12CommandList>() {
-                        Ok(list) if kind == card.kind => {
-                            if let Some(inputs) = open.scene {
-                                lock(&self.pairs)[open.number].scene = Some(super::framegen::went(*inputs));
-                            }
-                            super::listing::ran(open.name, which);
-                            labels::went("run", which, open.name, 0);
-                            g.group.push(Some(list));
-                            g.ran.push(Ran { pair: open.number, raw, marks: open.marks, _sharpen: open.sharpen });
-                            self.counts.ran[which].fetch_add(1, Relaxed);
+                    if kind == card.kind {
+                        if let Some(inputs) = open.scene {
+                            lock(&self.pairs)[open.number].scene = Some(super::framegen::went(*inputs));
                         }
-                        _ => self.lost(open, &self.counts.wrong),
+                        super::listing::ran(open.name, which);
+                        labels::went("run", which, open.name, 0);
+                        g.group.push(Some(cmd_list));
+                        g.ran.push(Ran { pair: open.number, raw, marks: open.marks, _sharpen: open.sharpen });
+                        self.counts.ran[which].fetch_add(1, Relaxed);
+                    } else {
+                        self.lost(open, &self.counts.wrong);
                     }
                 }
                 Order::Wait { address, value } => {
-                    self.flush(which, &mut g);
                     labels::went("waits", which, address, value);
-                    self.signals.wait(&card.queue, address, value);
+                    self.signals.wait_or_flush(address, value, || {
+                        self.flush(which, &mut g);
+                        &card.queue
+                    });
                 }
                 Order::Write { address, value } => {
                     self.flush(which, &mut g);
@@ -421,23 +425,53 @@ impl Submission {
         let done = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
+        let mut freed: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+        let mut drop_upscalers: Vec<Arc<dyn Send + Sync>> = Vec::new();
+        let mut drop_scenes: Vec<Arc<super::framegen::Copies>> = Vec::new();
+        let mut completed: Vec<Landing> = Vec::new();
         for (card, &done) in self.cards.iter().zip(&done) {
-            loop {
-                let l = {
-                    let mut landing = lock(&card.landing);
-                    if landing.front().is_none_or(|l| l.n > done) {
-                        break;
+            completed.clear();
+            {
+                let mut landing = lock(&card.landing);
+                while landing.front().is_some_and(|l| l.n <= done) {
+                    completed.push(landing.pop_front().expect("just seen"));
+                }
+            }
+            if completed.is_empty() {
+                continue;
+            }
+            // Mark pairs as no longer begun in one lock acquisition before waking waiting threads
+            // (so `through()`/`still()` never see finished pairs as still begun), while deferring
+            // resource drops and `free`/`more` updates until after `word.reached()`.
+            let mut max_us = 0u64;
+            let any_ran = completed.iter().any(|l| !l.ran.is_empty());
+            if any_ran {
+                let mut pairs = lock(&self.pairs);
+                for l in &completed {
+                    for Ran { pair, .. } in &l.ran {
+                        let p = &mut pairs[*pair];
+                        if let Some(s) = p.scene.take() {
+                            drop_scenes.push(s);
+                        }
+                        if let Some(u) = p.upscaler.take() {
+                            drop_upscalers.push(u);
+                        }
+                        (p.begun, p.sent) = (false, false);
+                        max_us = max_us.max(p.since.elapsed().as_micros() as u64);
+                        freed[p.kind].push(*pair);
                     }
-                    landing.pop_front().expect("just seen")
-                };
-                for Ran { pair, marks, raw, .. } in &l.ran {
-                    if done != u64::MAX && let Some(work) = raw {
+                }
+            }
+            if max_us != 0 {
+                self.counts.longest.fetch_max(max_us, Relaxed);
+            }
+            for l in &completed {
+                for Ran { raw, .. } in &l.ran {
+                    if done != u64::MAX
+                        && let Some(work) = raw
+                    {
                         work.complete();
                     }
-                    if let Some(clock) = clock::there() {
-                        clock.landed(card.kind, *pair, marks);
-                    }
-                    self.give_back(*pair);
                 }
                 for &(address, value) in &l.notes {
                     if word(address & !7).is_some() {
@@ -447,8 +481,27 @@ impl Submission {
                 }
                 labels::went("through", card.kind, l.word.address(), l.value);
                 l.word.reached(l.value);
+                if let Some(clock) = clock::there() {
+                    for Ran { pair, marks, .. } in &l.ran {
+                        clock.landed(card.kind, *pair, marks);
+                    }
+                }
             }
         }
+        let mut woke = false;
+        for (kind, batch) in freed.into_iter().enumerate() {
+            if !batch.is_empty() {
+                lock(&self.free[kind]).extend(batch);
+                woke = true;
+            }
+        }
+        if woke {
+            *lock(&self.more.0) = true;
+            self.more.1.notify_one();
+        }
+        // Release COM/upscaler resources outside every lock and after waking engine threads.
+        drop(drop_scenes);
+        drop(drop_upscalers);
         done
     }
 
@@ -484,7 +537,7 @@ impl Submission {
                         )
                         .is_ok()
                 },
-                || self.signals.any_late(),
+                || self.signals.any_poll_late(),
                 // SAFETY: this worker's event, as above.
                 |limit| unsafe { WaitForSingleObject(self.signals.wake.0, limit) },
             );
@@ -497,13 +550,14 @@ impl Submission {
     }
 
     fn give_back(&self, pair: usize) {
-        let (kind, upscaler) = {
+        let (kind, scene, upscaler) = {
             let pair = &mut lock(&self.pairs)[pair];
-            pair.scene = None;
+            let scene = pair.scene.take();
             (pair.begun, pair.sent) = (false, false);
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
-            (pair.kind, pair.upscaler.take())
+            (pair.kind, scene, pair.upscaler.take())
         };
+        drop(scene);
         drop(upscaler);
         lock(&self.free[kind]).push(pair);
         *lock(&self.more.0) = true;
@@ -624,13 +678,15 @@ impl Lists for Submission {
         }
         let kind_of = self.command_types[kind];
         // SAFETY: plain creations.
-        let (allocator, list) = unsafe {
+        let (allocator, list, cmd_list) = unsafe {
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind_of).map_err(err("memory for a list"))?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind_of, &allocator, None).map_err(err("a list"))?;
-            (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
+            let list7 = list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?;
+            let cmd_list = list7.cast::<ID3D12CommandList>().map_err(err("a command list"))?;
+            (allocator, list7, cmd_list)
         };
         let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { scene: None, upscaler: None, allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
+        pairs.push(Pair { scene: None, upscaler: None, allocator, list: list.clone(), cmd_list, kind, begun: true, sent: false, since: Instant::now() });
         Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None })
     }
 
@@ -705,16 +761,20 @@ struct Late {
     fence: ID3D12Fence,
     /// The card writes it: the memory follows the fence. Else a queue waits for one that nobody was seen to write: the fence follows the memory.
     by_card: bool,
+    /// Whether this entry needs periodic polling (CPU-written word without a known writer, or `SetEventOnCompletion` fallback).
+    poll: bool,
 }
 
 /// The words the engine's queues wait for each other with, by address.
 struct Signals {
     device: ID3D12Device,
-    all: Mutex<HashMap<u64, Signal>>,
+    all: Mutex<Map<u64, Signal>>,
     late: Mutex<Vec<Late>>,
     /// Number of words with a writer. The table never removes a word, so this cannot wrap.
     first_writers: AtomicU64,
     any: AtomicBool,
+    /// True only when at least one `Late` entry requires periodic polling (CPU-written word without a known writer, or fence event fallback).
+    poll_late: AtomicBool,
     wake: Event,
     waits: AtomicU64,
     writes: AtomicU64,
@@ -735,6 +795,7 @@ impl Signals {
             late: Mutex::default(),
             first_writers: AtomicU64::new(0),
             any: AtomicBool::new(false),
+            poll_late: AtomicBool::new(false),
             wake,
             waits: AtomicU64::new(0),
             writes: AtomicU64::new(0),
@@ -768,6 +829,7 @@ impl Signals {
                     let mut late = lock(&self.late);
                     self.first_writers.fetch_add(1, Relaxed);
                     late.retain(|l| l.by_card || l.address != address);
+                    self.poll_late.store(late.iter().any(|l| l.poll), Release);
                 }
             }
         }
@@ -782,10 +844,16 @@ impl Signals {
         self.is_late(address, value, fence, None);
     }
 
-    fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
+    fn wait_or_flush<'a>(&self, address: u64, value: u64, flush: impl FnOnce() -> &'a ID3D12CommandQueue) {
         self.waits.fetch_add(1, Relaxed);
         let before = self.first_writers.load(Relaxed);
         let Some((fence, followed)) = self.fence(address, FenceUse::Wait(value)) else { return };
+        // SAFETY: a plain query on a live fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        if followed && done >= value && done != u64::MAX {
+            return;
+        }
+        let queue = flush();
         // SAFETY: the queue waits on a live fence even when a writer already signals it.
         let _ = unsafe { queue.Wait(&fence, value) };
         // SAFETY: only a word without a known writer needs a completion check for polling.
@@ -816,27 +884,50 @@ impl Signals {
             }
             late = lock(&self.late);
         }
-        late.push(Late { address, value, fence, by_card: before.is_none() });
+        let by_card = before.is_none();
+        // Publish `Late` and `self.any = true` BEFORE arming `SetEventOnCompletion` (while holding `self.late`),
+        // so any synchronous or immediate wakeup from D3D12 is guaranteed to observe `any == true` and synchronize on `self.late`.
+        late.push(Late { address, value, fence: fence.clone(), by_card, poll: !by_card });
+        self.any.store(true, Release);
+        let event_armed = if by_card {
+            // SAFETY: live fence and live event handle owned by `self`.
+            unsafe { fence.SetEventOnCompletion(value, self.wake.0) }.is_ok()
+        } else {
+            false
+        };
+        if !event_armed {
+            if let Some(last) = late.last_mut() {
+                last.poll = true;
+            }
+            self.poll_late.store(true, Release);
+        }
         drop(late);
-        if !self.any.swap(true, Release) {
+        if !event_armed {
             // SAFETY: ours.
             let _ = unsafe { SetEvent(self.wake.0) };
         }
     }
 
+    #[cfg(test)]
     fn any_late(&self) -> bool {
         self.any.load(Acquire)
     }
 
+    fn any_poll_late(&self) -> bool {
+        self.poll_late.load(Acquire)
+    }
+
     /// Lets memory and fences say the same.
     fn look(&self) {
-        if !self.any_late() {
+        if !self.any.load(Acquire) {
             return;
         }
         let mut late = lock(&self.late);
+        let mut need_poll = false;
         late.retain(|l| {
             // SAFETY: a plain query.
             if l.by_card && unsafe { l.fence.GetCompletedValue() } < l.value {
+                need_poll |= l.poll;
                 return true;
             }
             let Some(now) = word(l.address) else {
@@ -853,9 +944,12 @@ impl Signals {
                 // SAFETY: nobody else signals it (see [`Self::fence`], which takes this lock).
                 let _ = unsafe { l.fence.Signal(now) };
             }
-            now < l.value
+            let keep = now < l.value;
+            need_poll |= keep;
+            keep
         });
         self.any.store(!late.is_empty(), Release);
+        self.poll_late.store(need_poll, Release);
     }
 
     /// The words, as they are now.

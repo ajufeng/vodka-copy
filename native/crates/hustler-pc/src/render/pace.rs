@@ -25,6 +25,8 @@ const BEGINS_ANYWAY: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept.
 const AWAKE: Duration = Duration::from_micros(1500);
+/// With a high-resolution waitable timer, wake jitter stays well under 0.5 ms.
+const AWAKE_HIRES: Duration = Duration::from_micros(600);
 
 /// The title's effective interval, before any extra hold for a picture.
 /// Reflex reads this without locking the clock. Zero until the first set or wait.
@@ -193,12 +195,61 @@ fn cap_wait(cap: Duration, target: Duration, elapsed: Duration, blocked: Duratio
     if target > cap { blocked.min(cap.saturating_sub(elapsed)) } else { blocked }
 }
 
+struct HiResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl HiResTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: creating an anonymous high-resolution waitable timer owned by this thread-local.
+        let h = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) };
+        (!h.is_null()).then_some(Self(h))
+    }
+
+    fn sleep(&self, dur: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        let ticks_100ns = (dur.as_nanos() / 100).min(i64::MAX as u128) as i64;
+        if ticks_100ns <= 0 {
+            return true;
+        }
+        let due: i64 = -ticks_100ns;
+        // SAFETY: valid waitable timer handle and aligned relative due time.
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, INFINITE) == 0
+        }
+    }
+}
+
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        // SAFETY: closing the thread-local timer handle owned by `Self`.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+thread_local! {
+    static HIRES_TIMER: Option<HiResTimer> = HiResTimer::new();
+}
+
 fn sleep_until(started: Instant, time: Duration) -> Duration {
     if time.is_zero() {
         return Duration::ZERO;
     }
     let until = started + time;
-    if let Some(most) = time.checked_sub(AWAKE) {
+    let slept_hires = HIRES_TIMER.with(|timer| {
+        let Some(timer) = timer.as_ref() else { return false };
+        if let Some(most) = time.checked_sub(AWAKE_HIRES) {
+            return timer.sleep(most);
+        }
+        true
+    });
+    if !slept_hires
+        && let Some(most) = time.checked_sub(AWAKE)
+    {
         std::thread::sleep(most);
     }
     while Instant::now() < until {
