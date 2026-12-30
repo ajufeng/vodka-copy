@@ -72,7 +72,7 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 
 /// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder, or if somebody else is at its files, the renderer
 /// does without: all is compiled at its first use.
-pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
+pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>, limit: usize) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
     let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
@@ -81,7 +81,7 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
         let off = if card::is_amd() { "stays on for AMD" } else { driver::without_its_own(device) };
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
     }
-    match Drawn::open(folder) {
+    match Drawn::first(folder, limit) {
         Ok((drawn, before)) => (compiled, Some(drawn), before),
         Err(why) => {
             say(why);
@@ -99,9 +99,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     prepare::before_play(&device, places);
-    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
+    let most: usize = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    // Keep only what Programs::ahead will use. Leave the choice to it if an override overflows.
+    let limit = most.checked_mul(3).map_or(usize::MAX, |n| n / 4);
+    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref(), limit);
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
-    let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
     // SAFETY: the verified title has not started. The device and frame
     // reset hook are known now. Validate the pack before any filter change.

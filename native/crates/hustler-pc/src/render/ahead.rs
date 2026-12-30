@@ -107,8 +107,13 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl Drawn {
-    /// The list of a folder, and what stands in it: first what this run is likely to draw with.
+    #[cfg(test)]
     pub(crate) fn open(folder: &Path) -> Result<(Drawn, Vec<Wanted>), String> {
+        Self::first(folder, usize::MAX)
+    }
+
+    /// Keep the whole list on disk and remember every name. Return only the first pipelines in draw order.
+    pub(crate) fn first(folder: &Path, limit: usize) -> Result<(Drawn, Vec<Wanted>), String> {
         let path = folder.join(FILE);
         let of = |e: std::io::Error| format!("{}: {e}", path.display());
         std::fs::create_dir_all(folder).map_err(of)?;
@@ -140,6 +145,7 @@ impl Drawn {
         let known = said.names.into_keys().collect();
         let wanted = order
             .into_iter()
+            .take(limit)
             .map(|i| {
                 let (of, quad) = &mut said.met[i].0;
                 (Pipeline { graphics: of.graphics.take(), ..*of }, *quad)
@@ -503,6 +509,34 @@ mod tests {
 
         let said = Said::of(&have);
         assert_eq!(said.by_use(), (vec![0, 1], 32));
+    }
+
+    #[test]
+    fn opening_a_prefix_keeps_the_full_history() {
+        let at = folder("prefix");
+        let (drawn, _) = Drawn::open(&at).unwrap();
+        for hash in [1, 2, 3] {
+            drawn.note(&of(&compute(hash)), false, &compute(hash));
+        }
+        drawn.lately(&vec![name_of(&of(&compute(3)), false); LISTS / 16 + 1]);
+        drop(drawn);
+
+        let (drawn, first) = Drawn::first(&at, 1).unwrap();
+        assert_eq!(hashes(&first), [(3, 0, false)]);
+        assert_eq!(drawn.len(), 3);
+        let path = at.join(FILE);
+        let saved = std::fs::read(&path).unwrap();
+        assert!(saved.len() < 1000);
+        drawn.note(&of(&compute(2)), false, &compute(2));
+        drop(drawn);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let (drawn, none) = Drawn::first(&at, 0).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(drawn.len(), 3);
+        drawn.note(&of(&compute(4)), false, &compute(4));
+        drop(drawn);
+        assert_eq!(hashes(&Drawn::open(&at).unwrap().1), [(3, 0, false), (1, 0, false), (2, 0, false), (4, 0, false)]);
+        let _ = std::fs::remove_dir_all(&at);
     }
 
     #[test]
