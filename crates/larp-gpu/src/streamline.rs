@@ -90,6 +90,12 @@ const QUIESCE_TIMEOUT: Duration = Duration::from_millis(50);
 /// the list it is tagged with.
 const ONLY_VALID_NOW: u32 = 0;
 
+/// `ResourceLifecycle::eValidUntilPresent`: the resource stays alive,
+/// unmodified, and in its tagged state through `Present()`, so Streamline
+/// reads it directly instead of cloning it (`nv.sl.common.clone.tagVolatile.*`)
+/// during `slSetTagForFrame`.
+const VALID_UNTIL_PRESENT: u32 = 1;
+
 /// `DLSSGFlags::eRetainResourcesWhenOff`.
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
 
@@ -1142,10 +1148,37 @@ fn backbuffer_tag(extent: Extent) -> Option<ResourceTag> {
     })
 }
 
-/// Tags frame `frame`'s depth, motion vectors and (if there is one) its
-/// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there. Rejects zero or out-of-bounds extents before calling
-/// into Streamline.
+/// Chooses the Streamline `ResourceLifecycle` for a tag. Retained
+/// `Pool::FrameGen` copies (`depth`, `motion_vectors`, `hudless`, and
+/// `distortion`) remain live, unmodified, and in their declared resting read
+/// states through `Present()` (with `queue_parallelism_mode = 0`), matching
+/// Native and avoiding Streamline's `nv.sl.common.clone.tagVolatile.*` clones.
+/// Extent-only tags (null resource pointer) and any volatile/unretained
+/// resource keep `ONLY_VALID_NOW`.
+const fn tag_lifecycle(has_resource: bool, retained_until_present: bool) -> u32 {
+    if has_resource && retained_until_present {
+        VALID_UNTIL_PRESENT
+    } else {
+        ONLY_VALID_NOW
+    }
+}
+
+/// Returns `std::ptr::null_mut()` when no non-null tag requires an immediate
+/// volatile copy on `list`; otherwise passes `list` so Streamline can copy it.
+fn tag_cmd_buffer(tags: &[ResourceTag], count: usize, list: *mut c_void) -> *mut c_void {
+    if tags[..count].iter().any(|t| !t.resource.is_null() && t.lifecycle == ONLY_VALID_NOW) {
+        list
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// Tags frame `frame`'s depth, motion vectors, optional HUD-less picture, and
+/// optional distortion field for its upcoming present. All tagged textures are
+/// `Pool::FrameGen` copies kept valid and unmodified in their resting read
+/// state through `Present()`, so they use `VALID_UNTIL_PRESENT` with a null
+/// `cmdBuffer` (matching Native) instead of triggering volatile clones.
+/// Rejects zero or out-of-bounds extents before calling into Streamline.
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
@@ -1203,7 +1236,7 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             base: Base::new(RESOURCE_TAG_GUID, 1),
             resource: r,
             kind: *kind,
-            lifecycle: ONLY_VALID_NOW,
+            lifecycle: tag_lifecycle(true, true),
             extent: *extent,
         };
         count += 1;
@@ -1214,9 +1247,11 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     }
     let viewport = viewport();
     let _sync = dlssg_sync();
+    let cmd_buffer = tag_cmd_buffer(&tags, count, list.as_raw());
     // SAFETY: tags of the SDK's layout over stack resources alive for the call;
-    // an open list of ours.
-    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
+    // retained Pool::FrameGen copies stay valid and unmodified through Present(),
+    // so `cmd_buffer` is null and Streamline skips volatile cloning.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, cmd_buffer) };
     said("slSetTagForFrame", result);
     result == 0
 }
@@ -1229,8 +1264,9 @@ pub(crate) fn tag_backbuffer(frame: u64, list: &ID3D12GraphicsCommandList, exten
     let Some(token) = token(api, frame) else { return false };
     let viewport = viewport();
     let _sync = dlssg_sync();
-    // SAFETY: a valid backbuffer extent tag and an open list of ours.
-    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, &bb, 1, list.as_raw()) };
+    let cmd_buffer = tag_cmd_buffer(std::slice::from_ref(&bb), 1, list.as_raw());
+    // SAFETY: a valid extent-only backbuffer tag needs no command buffer copy.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, &bb, 1, cmd_buffer) };
     said("slSetTagForFrame", result);
     result == 0
 }
@@ -2090,5 +2126,80 @@ mod tests {
             FenceWaitOutcome::TimedOut
         );
         assert_eq!(sleeps, [200, 200, 50]);
+    }
+
+    #[test]
+    fn tag_lifecycle_uses_valid_until_present_and_null_cmd_buffer_for_retained_copies() {
+        use super::{
+            BUFFER_BACKBUFFER, BUFFER_DEPTH, BUFFER_DISTORTION, BUFFER_HUDLESS,
+            BUFFER_MOTION_VECTORS, Base, Extent, ONLY_VALID_NOW, RESOURCE_TAG_GUID,
+            Resource, ResourceTag, VALID_UNTIL_PRESENT, backbuffer_tag, tag_cmd_buffer,
+            tag_lifecycle,
+        };
+        use std::ffi::c_void;
+
+        assert_eq!(tag_lifecycle(true, true), VALID_UNTIL_PRESENT);
+        assert_eq!(tag_lifecycle(true, false), ONLY_VALID_NOW);
+        assert_eq!(tag_lifecycle(false, true), ONLY_VALID_NOW);
+        assert_eq!(tag_lifecycle(false, false), ONLY_VALID_NOW);
+
+        let dummy_list = 0x1234usize as *mut c_void;
+        let mut dummy_res = std::mem::MaybeUninit::<Resource>::zeroed();
+        let res_ptr = dummy_res.as_mut_ptr();
+        let full = Extent { top: 0, left: 0, width: 2560, height: 1440 };
+
+        let retained_tags = [
+            ResourceTag {
+                base: Base::new(RESOURCE_TAG_GUID, 1),
+                resource: res_ptr,
+                kind: BUFFER_DEPTH,
+                lifecycle: tag_lifecycle(true, true),
+                extent: full,
+            },
+            ResourceTag {
+                base: Base::new(RESOURCE_TAG_GUID, 1),
+                resource: res_ptr,
+                kind: BUFFER_MOTION_VECTORS,
+                lifecycle: tag_lifecycle(true, true),
+                extent: full,
+            },
+            ResourceTag {
+                base: Base::new(RESOURCE_TAG_GUID, 1),
+                resource: res_ptr,
+                kind: BUFFER_HUDLESS,
+                lifecycle: tag_lifecycle(true, true),
+                extent: full,
+            },
+            ResourceTag {
+                base: Base::new(RESOURCE_TAG_GUID, 1),
+                resource: res_ptr,
+                kind: BUFFER_DISTORTION,
+                lifecycle: tag_lifecycle(true, true),
+                extent: full,
+            },
+            backbuffer_tag(full).expect("valid backbuffer tag"),
+        ];
+        assert_eq!(retained_tags[4].kind, BUFFER_BACKBUFFER);
+        assert_eq!(retained_tags[4].lifecycle, ONLY_VALID_NOW);
+        assert!(retained_tags[4].resource.is_null());
+        for tag in &retained_tags[..4] {
+            assert_eq!(tag.lifecycle, VALID_UNTIL_PRESENT);
+        }
+        assert!(tag_cmd_buffer(&retained_tags, retained_tags.len(), dummy_list).is_null());
+
+        // Extent-only clear/backbuffer tags also pass a null cmdBuffer.
+        let bb = backbuffer_tag(full).expect("valid backbuffer tag");
+        assert!(tag_cmd_buffer(std::slice::from_ref(&bb), 1, dummy_list).is_null());
+
+        // Any non-null volatile/unretained tag keeps ONLY_VALID_NOW and requires `list`.
+        let volatile_tag = ResourceTag {
+            base: Base::new(RESOURCE_TAG_GUID, 1),
+            resource: res_ptr,
+            kind: BUFFER_HUDLESS,
+            lifecycle: tag_lifecycle(true, false),
+            extent: full,
+        };
+        assert_eq!(volatile_tag.lifecycle, ONLY_VALID_NOW);
+        assert_eq!(tag_cmd_buffer(std::slice::from_ref(&volatile_tag), 1, dummy_list), dummy_list);
     }
 }
