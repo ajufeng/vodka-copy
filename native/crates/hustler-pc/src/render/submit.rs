@@ -176,6 +176,7 @@ struct Ran {
 #[derive(Default)]
 struct Going {
     group: Vec<Option<ID3D12CommandList>>,
+    scene: Option<(usize, Box<super::framegen::Inputs>)>,
     ran: Vec<Ran>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
@@ -335,8 +336,14 @@ impl Submission {
                     };
                     match open.list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
-                            if let Some(inputs) = open.scene {
-                                lock(&self.pairs)[open.number].scene = Some(super::framegen::went(*inputs));
+                            if let Some(mut inputs) = open.scene {
+                                // Only the last scene is presented. Earlier copies are
+                                // still written by the GPU and need their own leases.
+                                if let Some((pair, earlier)) = g.scene.take() {
+                                    inputs.said.reset |= earlier.said.reset;
+                                    lock(&self.pairs)[pair].scene = Some(earlier.copies);
+                                }
+                                g.scene = Some((open.number, inputs));
                             }
                             super::listing::ran(open.name, which);
                             labels::went("run", which, open.name, 0);
@@ -377,6 +384,11 @@ impl Submission {
         let _ = self.mapper.before(queue);
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
+        // A concurrent present can take the copies as soon as we publish them.
+        // Queue their writers first, keeping the producer lease until its fence.
+        if let Some((pair, inputs)) = g.scene.take() {
+            lock(&self.pairs)[pair].scene = Some(super::framegen::went(*inputs));
+        }
         // A closed or discarded list proves nothing. Mark only the suffix
         // passed to this ExecuteCommandLists, on the queue that received it.
         if crate::settings::raw_armed() {

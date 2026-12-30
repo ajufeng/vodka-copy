@@ -86,6 +86,39 @@ impl Bench {
 }
 
 #[test]
+fn frame_inputs_are_published_only_after_their_list_is_submitted() {
+    use super::super::framegen;
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let done = Arc::new(Word::default());
+    let queue = |reset| {
+        let Order::Run(mut list) = b.copy(false, 0, 1) else { unreachable!() };
+        // Only the leases are used here. Neither resource is sampled.
+        let inputs = framegen::Inputs::test(b.places.clone(), b.places.clone(), framegen::Said {
+            render: [64, 32], frame_ms: 16.0, motion_size: [64, 32], motion_scale: [1.0; 2], jitter: [0.0; 2],
+            reset, planes: [0.1, 1000.0], fov: 1.0, depth_inverted: true, motion_jittered: false,
+        });
+        let lease = Arc::downgrade(&inputs.copies);
+        list.scene = Some(Box::new(inputs));
+        b.s.go(0, vec![Order::Run(list)]);
+        lease
+    };
+    let first = queue(true);
+    let last = queue(false);
+    assert!(framegen::take().is_none(), "the producer is still buffered");
+    b.s.sent(0);
+    let shown = framegen::take().unwrap();
+    assert!(Arc::ptr_eq(&shown.copies, &last.upgrade().unwrap()));
+    assert!(shown.said.reset);
+    drop(shown);
+    assert!(first.upgrade().is_some() && last.upgrade().is_some());
+    b.s.signal(0, &done, 1);
+    b.until("the producer", || done.now() == 1);
+    assert!(first.upgrade().is_none() && last.upgrade().is_none());
+    b.quiet();
+}
+
+#[test]
 fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(b) = Bench::new() else { return };
