@@ -610,7 +610,7 @@ impl ByGame {
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
+    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref(), usize::MAX);
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let (finished, tracked) = completion_index(device, folder(places).as_deref(), card::is_amd());
     let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));

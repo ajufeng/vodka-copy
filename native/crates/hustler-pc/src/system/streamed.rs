@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Pack short ranges in the streamed page return queue.
 //! The pool of what is streamed ("Memory" in docs/PC_SYSTEM.md).
 //!
 //! The engine asks for the memory of a resource as a list: chunks for the processor, then chunks for the card, all of them or none. The console's
@@ -149,7 +150,7 @@ struct Kept {
     is: Box<[u64]>,
     pages: u32,
     /// As they came. (What is no longer kept stays in here until its turn comes.)
-    order: VecDeque<(u32, u32)>,
+    order: VecDeque<u32>,
     most: u32,
 }
 
@@ -199,16 +200,49 @@ impl Kept {
             }
         }
         self.pages += pages;
-        self.order.push_back((page, pages));
+        // Pack a 20-bit page index and a 12-bit page count. A zero
+        // count marks a wide entry. Keep every range in arrival order.
+        if page < 1 << 20 && pages < 4096 {
+            self.order.push_back(page | (pages << 20));
+        } else {
+            self.push_large(page, pages);
+        }
+        if self.pages > self.most {
+            self.drain(&mut gone);
+        }
+    }
+
+    #[cold]
+    fn push_large(&mut self, page: u32, pages: u32) {
+        // The largest block is 2^20 pages. Store its length minus one
+        // in the low bits and leave the full page index in the next word.
+        const { assert!(ORDERS <= 21) }
+        debug_assert!((1..=1 << 20).contains(&pages));
+        self.order.push_back(pages - 1);
+        self.order.push_back(page);
+    }
+
+    #[inline(never)]
+    fn drain(&mut self, gone: &mut impl FnMut(u32, u32)) {
         while self.pages > self.most {
-            let Some((from, n)) = self.order.pop_front() else { return };
+            let Some(word) = self.order.pop_front() else {
+                return;
+            };
+            let (from, n) = if word >= 1 << 20 {
+                (word & ((1 << 20) - 1), word >> 20)
+            } else {
+                let Some(from) = self.order.pop_front() else {
+                    return;
+                };
+                (from, word + 1)
+            };
             if n == 1 {
                 if self.take(from, n) {
                     gone(from, 1);
                 }
                 continue;
             }
-            self.release(from, n, &mut gone);
+            self.release(from, n, gone);
         }
     }
 

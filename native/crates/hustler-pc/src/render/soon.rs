@@ -100,6 +100,21 @@ mod tests {
     }
 
     #[test]
+    fn a_collector_keeps_the_list_without_starting_early_compilation() {
+        use super::super::{met::Met, pack::tests::pack};
+        let there = Arc::new(pack("early", &[(7, 3, 0, Vec::new(), Vec::new())]));
+        for early in [false, true] {
+            let met = Met::new(there.clone(), true, early);
+            let words: Arc<[u8]> = vec![1, 2].into();
+            met.soon.of.lock().unwrap().since = Some(Instant::now() - 3 * STRETCH);
+            met.pipeline(&words);
+            assert_eq!(met.created(), 1);
+            assert_eq!(Arc::strong_count(&words), if early { 3 } else { 2 });
+            assert_eq!(met.soon.of.lock().unwrap().waiting.len(), usize::from(early));
+        }
+    }
+
+    #[test]
     fn whoever_waits_gets_all_that_came() {
         let soon = Soon::default();
         let words: Arc<[u8]> = vec![1u8, 2].into();

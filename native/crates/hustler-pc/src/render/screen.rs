@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -175,6 +175,11 @@ impl Screen {
         s.microseconds += began.elapsed().as_micros() as u64;
         slow::spent(On::Screen, began.elapsed());
         if let Err(why) = done {
+            // Air advances on execution, even if signaling fails. Undo only an unsubmitted list.
+            let sent = s.air.n;
+            for sheet in &mut s.sheets {
+                sheet.usage.cancel_after(sent);
+            }
             s.fsr.reset();
             framegen::missed();
             s.nr.discard();
@@ -415,7 +420,8 @@ impl State {
                     None
                 };
                 for pane in &panes {
-                    let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
+                    let done = self.air.fence.GetCompletedValue();
+                    let sheet = Sheet::of(&mut self.sheets, &self.device, pane, done, self.air.n + 1);
                     let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, chain.white));
                     if let Err(why) = laid { note(&mut self.whys, format!("a panel: {why}")); }
                 }
@@ -468,7 +474,6 @@ impl State {
                 passes.next_frame(&list);
             }
             self.air.fly(n, &self.queue)?;
-            self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
             if generated.is_some() {
                 let first = Instant::now();
                 chain.present(number)?;
@@ -739,9 +744,31 @@ struct Sheet {
     /// Where it lies for the processor, and how many texels fit.
     at: *mut u32,
     texels: usize,
-    has: Arc<Pane>,
-    /// The present that read it last ([`Air`]); [`u64::MAX`]: the one that is made now.
+    /// The upload owns the pixels. Keep only the panel's identity for repeat draws.
+    has: Weak<Pane>,
+    usage: SheetUse,
+}
+
+/// A new recording can read the same panel as an earlier, unfinished present.
+#[derive(Default)]
+struct SheetUse {
     until: u64,
+    previous: u64,
+}
+
+impl SheetUse {
+    fn record(&mut self, next: u64) {
+        if self.until != next {
+            self.previous = self.until;
+            self.until = next;
+        }
+    }
+
+    fn cancel_after(&mut self, sent: u64) {
+        if self.until > sent {
+            self.until = self.previous;
+        }
+    }
 }
 
 // SAFETY: `at` is the buffer's own memory, which anybody may write who has the sheet.
@@ -750,37 +777,39 @@ unsafe impl Send for Sheet {}
 impl Sheet {
     /// Where the card finds `pane`; the card is through with every present up to `done`. A sheet has a panel for as long as that is shown; then
     /// another gets it.
-    fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: u64) -> Result<u64, String> {
-        // (The card reads as many as the size says, whether they are there or not.)
-        if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
-            return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
-        }
-        let i = match all.iter().position(|s| Arc::ptr_eq(&s.has, pane)) {
+    fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: u64, next: u64) -> Result<u64, String> {
+        // Device removal does not prove completion.
+        let done = if done == u64::MAX { 0 } else { done };
+        let i = match all.iter().position(|s| s.has.as_ptr() == Arc::as_ptr(pane)) {
             Some(i) => i,
             None => {
+                // (The card reads as many as the size says, whether they are there or not.)
+                if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
+                    return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
+                }
                 let texels = pane.texels.len();
-                let free = all.iter().position(|s| s.until <= done && s.texels >= texels);
+                let free = all.iter().position(|s| s.usage.until <= done && s.texels >= texels);
                 let i = match free {
                     Some(i) => i,
                     None => {
                         // (One that is too small is of no use any more.)
-                        all.retain(|s| s.until > done);
-                        all.push(Sheet::new(device, texels, pane.clone())?);
+                        all.retain(|s| s.usage.until > done);
+                        all.push(Sheet::new(device, texels)?);
                         all.len() - 1
                     }
                 };
                 // SAFETY: there is room for as many; nobody reads it now.
                 unsafe { std::ptr::copy_nonoverlapping(pane.texels.as_ptr(), all[i].at, texels) };
-                all[i].has = pane.clone();
+                all[i].has = Arc::downgrade(pane);
                 i
             }
         };
-        all[i].until = u64::MAX;
+        all[i].usage.record(next);
         // SAFETY: a plain question.
         Ok(unsafe { all[i].buffer.GetGPUVirtualAddress() })
     }
 
-    fn new(device: &ID3D12Device, texels: usize, has: Arc<Pane>) -> Result<Sheet, String> {
+    fn new(device: &ID3D12Device, texels: usize) -> Result<Sheet, String> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: 4 * texels.max(1) as u64,
@@ -800,7 +829,7 @@ impl Sheet {
                 .map_err(err("memory for a panel"))?;
             let buffer = buffer.ok_or("no memory for a panel")?;
             buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)).map_err(err("memory for a panel"))?;
-            Ok(Sheet { buffer, at: at.cast(), texels, has, until: 0 })
+            Ok(Sheet { buffer, at: at.cast(), texels, has: Weak::new(), usage: SheetUse::default() })
         }
     }
 }
@@ -1382,30 +1411,46 @@ impl Shots for Asked {
     }
 
     fn take(&self, frame: u64, shot: Shot) {
-        let [width, height] = shot.size.map(|n| n as usize);
-        let order = if shot.format == DXGI_FORMAT_B8G8R8A8_UNORM { [2, 1, 0] } else { [0, 1, 2] };
-        let texels = plain(&shot).map(|rows| {
-            let rows = rows.chunks(shot.pitch).take(height).flat_map(|row| row[..4 * width].chunks_exact(4));
-            rows.flat_map(|t| order.map(|c| t[c])).collect()
-        });
-        let why = || format!("a picture of format {} is not written down", shot.format.0);
-        pictures::give(frame, texels.map(|texels| (shot.size, texels)).ok_or_else(why));
+        let texels = scene_rgb(&shot);
+        drop(shot.rows);
+        pictures::give(frame, texels.map(|texels| (shot.size, texels)));
     }
 }
 
+fn scene_rgb(shot: &Shot) -> Result<Vec<u8>, String> {
+    fn rgb(shot: &Shot, pixel: impl Fn(&[u8]) -> [u8; 3]) -> Vec<u8> {
+        let [width, height] = shot.size.map(|n| n as usize);
+        let mut texels = Vec::with_capacity(width * height * 3);
+        for row in shot.rows.chunks(shot.pitch).take(height) {
+            texels.extend(row[..4 * width].chunks_exact(4).flat_map(&pixel));
+        }
+        texels
+    }
+
+    match shot.format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => Ok(rgb(shot, |p| [p[0], p[1], p[2]])),
+        DXGI_FORMAT_B8G8R8A8_UNORM => Ok(rgb(shot, |p| [p[2], p[1], p[0]])),
+        DXGI_FORMAT_R10G10B10A2_UNORM => Ok(rgb(shot, |p| ten_bit(p, shot.white))),
+        _ => Err(format!("a picture of format {} is not written down", shot.format.0)),
+    }
+}
+
+fn ten_bit(bytes: &[u8], white: f32) -> [u8; 3] {
+    let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let c = [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0);
+    let c = if white > 0.0 { dimmed(c, f64::from(white)) } else { c };
+    c.map(|c| (c * 255.0).round() as u8)
+}
+
 /// The picture with eight bits a colour, as an ordinary screen would show it.
+#[cfg(test)]
 fn plain(shot: &Shot) -> Option<Vec<u8>> {
     match shot.format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => Some(shot.rows.clone()),
-        DXGI_FORMAT_R10G10B10A2_UNORM => {
-            let word = |w: &[u8]| {
-                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                let c = [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0);
-                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white)) } else { c }.map(|c| (c * 255.0).round() as u8);
-                [r, g, b, 255]
-            };
-            Some(shot.rows.chunks_exact(4).flat_map(word).collect())
-        }
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(shot.rows.chunks_exact(4).flat_map(|bytes| {
+            let [r, g, b] = ten_bit(bytes, shot.white);
+            [r, g, b, 255]
+        }).collect()),
         _ => None,
     }
 }
