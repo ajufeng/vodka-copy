@@ -33,6 +33,30 @@ impl Shots for Never {
     }
 }
 
+#[test]
+fn scene_rows_skip_padding_and_keep_the_colour_order() {
+    let mut shot = Shot {
+        size: [1, 2],
+        pitch: 8,
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        rows: vec![1, 2, 3, 90, 77, 77, 77, 77, 4, 5, 6, 0],
+        white: 0.0,
+    };
+    assert_eq!(scene_rgb(&shot).unwrap(), [3, 2, 1, 6, 5, 4]);
+    shot.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    assert_eq!(scene_rgb(&shot).unwrap(), [1, 2, 3, 4, 5, 6]);
+    shot.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    shot.rows[..4].copy_from_slice(&1023_u32.to_le_bytes());
+    shot.rows[8..].copy_from_slice(&(1023_u32 << 20).to_le_bytes());
+    assert_eq!(scene_rgb(&shot).unwrap(), [255, 0, 0, 0, 0, 255]);
+    shot.white = 203.0;
+    let rows = plain(&shot).unwrap();
+    assert_eq!(scene_rgb(&shot).unwrap(), [&rows[..3], &rows[8..11]].concat());
+    shot.format = DXGI_FORMAT_UNKNOWN;
+    shot.pitch = 0;
+    assert!(scene_rgb(&shot).is_err());
+}
+
 fn hidden([width, height]: [u32; 2]) -> Option<usize> {
     // SAFETY: a plain creation, with a class of the system's.
     unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, width as i32, height as i32, None, None, None, None) }

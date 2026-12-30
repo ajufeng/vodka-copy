@@ -1326,30 +1326,46 @@ impl Shots for Asked {
     }
 
     fn take(&self, frame: u64, shot: Shot) {
-        let [width, height] = shot.size.map(|n| n as usize);
-        let order = if shot.format == DXGI_FORMAT_B8G8R8A8_UNORM { [2, 1, 0] } else { [0, 1, 2] };
-        let texels = plain(&shot).map(|rows| {
-            let rows = rows.chunks(shot.pitch).take(height).flat_map(|row| row[..4 * width].chunks_exact(4));
-            rows.flat_map(|t| order.map(|c| t[c])).collect()
-        });
-        let why = || format!("a picture of format {} is not written down", shot.format.0);
-        pictures::give(frame, texels.map(|texels| (shot.size, texels)).ok_or_else(why));
+        let texels = scene_rgb(&shot);
+        drop(shot.rows);
+        pictures::give(frame, texels.map(|texels| (shot.size, texels)));
     }
 }
 
+fn scene_rgb(shot: &Shot) -> Result<Vec<u8>, String> {
+    fn rgb(shot: &Shot, pixel: impl Fn(&[u8]) -> [u8; 3]) -> Vec<u8> {
+        let [width, height] = shot.size.map(|n| n as usize);
+        let mut texels = Vec::with_capacity(width * height * 3);
+        for row in shot.rows.chunks(shot.pitch).take(height) {
+            texels.extend(row[..4 * width].chunks_exact(4).flat_map(&pixel));
+        }
+        texels
+    }
+
+    match shot.format {
+        DXGI_FORMAT_R8G8B8A8_UNORM => Ok(rgb(shot, |p| [p[0], p[1], p[2]])),
+        DXGI_FORMAT_B8G8R8A8_UNORM => Ok(rgb(shot, |p| [p[2], p[1], p[0]])),
+        DXGI_FORMAT_R10G10B10A2_UNORM => Ok(rgb(shot, |p| ten_bit(p, shot.white))),
+        _ => Err(format!("a picture of format {} is not written down", shot.format.0)),
+    }
+}
+
+fn ten_bit(bytes: &[u8], white: f32) -> [u8; 3] {
+    let w = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let c = [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0);
+    let c = if white > 0.0 { dimmed(c, f64::from(white)) } else { c };
+    c.map(|c| (c * 255.0).round() as u8)
+}
+
 /// The picture with eight bits a colour, as an ordinary screen would show it.
+#[cfg(test)]
 fn plain(shot: &Shot) -> Option<Vec<u8>> {
     match shot.format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => Some(shot.rows.clone()),
-        DXGI_FORMAT_R10G10B10A2_UNORM => {
-            let word = |w: &[u8]| {
-                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                let c = [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0);
-                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white)) } else { c }.map(|c| (c * 255.0).round() as u8);
-                [r, g, b, 255]
-            };
-            Some(shot.rows.chunks_exact(4).flat_map(word).collect())
-        }
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(shot.rows.chunks_exact(4).flat_map(|bytes| {
+            let [r, g, b] = ten_bit(bytes, shot.white);
+            [r, g, b, 255]
+        }).collect()),
         _ => None,
     }
 }
