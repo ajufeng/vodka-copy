@@ -842,7 +842,7 @@ impl Shared {
             topology: if matches!(g.topology, TOPOLOGY_RECTANGLES | TOPOLOGY_QUADS) { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 } else { g.topology },
             targets,
             depth_format: plain(g.depth_format),
-            ..g.clone()
+            ..*g
         }
     }
 
@@ -1332,16 +1332,18 @@ fn blend(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BL
         out.RenderTarget = [engine.RenderTarget[0]; 8];
     }
     let used = targets.NumRenderTargets.min(8) as usize;
-    let whole = |i: &usize| whole_numbers(targets.RTFormats[*i]) && out.RenderTarget[*i].BlendEnable.as_bool();
-    let unblended: Vec<usize> = (0..used).filter(whole).collect();
+    let mut unblended = false;
+    for (target, &format) in out.RenderTarget[..used].iter_mut().zip(&targets.RTFormats) {
+        if target.BlendEnable.as_bool() && whole_numbers(format) {
+            target.BlendEnable = false.into();
+            unblended = true;
+        }
+    }
     let first = &out.RenderTarget[0];
     let second_output = |f| matches!(f, D3D12_BLEND_SRC1_COLOR | D3D12_BLEND_INV_SRC1_COLOR | D3D12_BLEND_SRC1_ALPHA | D3D12_BLEND_INV_SRC1_ALPHA);
     let two_outputs = first.BlendEnable.as_bool() && [first.SrcBlend, first.DestBlend, first.SrcBlendAlpha, first.DestBlendAlpha].into_iter().any(second_output);
-    if !unblended.is_empty() {
+    if unblended {
         out.IndependentBlendEnable = true.into();
-        for i in unblended {
-            out.RenderTarget[i].BlendEnable = false.into();
-        }
     } else if !engine.IndependentBlendEnable.as_bool() {
         return *engine;
     } else if used == 1 && two_outputs {
@@ -1470,6 +1472,9 @@ pub(crate) mod tests {
         each.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC1_ALPHA;
         assert_eq!(enabled(&blend(&each, &drawing_to(&[COLOUR]))), [true, false, false, false, false, false, false, false]);
         assert_eq!(blend(&each, &drawing_to(&[COLOUR, COLOUR])), each);
+        let integer = DXGI_FORMAT_R32_UINT;
+        assert_eq!(enabled(&blend(&each, &drawing_to(&[integer]))), [false, true, true, true, true, true, true, true]);
+        assert_eq!(enabled(&blend(&each, &drawing_to(&[integer; 8]))), [false; 8]);
     }
 
     /// Whatever is changed in a description, another pipeline comes of it.
