@@ -145,7 +145,10 @@ impl Textures {
             if tex.idle.beside {
                 tex.idle.accesses.fetch_add(1, Relaxed);
             } else {
-                tex.idle.last.fetch_max(self.frame.load(Relaxed), Relaxed);
+                let now = self.frame.load(Relaxed);
+                if tex.idle.last.load(Relaxed) < now {
+                    tex.idle.last.fetch_max(now, Relaxed);
+                }
             }
         }
         tex.clone()

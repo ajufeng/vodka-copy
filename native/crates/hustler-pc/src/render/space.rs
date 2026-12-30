@@ -45,7 +45,7 @@
 //! and a window's beginning is no multiple of 12. So the windows can begin one or two granules earlier as well ([`Space::on_twelve`]): a
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -57,6 +57,7 @@ use windows::core::{HSTRING, Interface};
 
 use super::cached::Cached;
 use super::card;
+use super::fast::Map;
 use super::files;
 use super::mapper::{Mapper, Row};
 use super::slow::{self, On};
@@ -394,9 +395,9 @@ struct Second {
     from: u64,
     granules: u32,
     /// The first of them for some granules in a row (the first one's number and how many).
-    of: HashMap<(u64, u32), u32>,
+    of: Map<(u64, u32), u32>,
     /// All of them that show a granule.
-    at: HashMap<u64, Vec<Alias>>,
+    at: Map<u64, Vec<Alias>>,
     /// Contiguous runs in granules, shared by aliases and permanent copies.
     free: ShortRanges,
 }
@@ -411,19 +412,19 @@ struct Backing {
     /// Heaps nothing leads to any more once the queue has come so far.
     gone: VecDeque<(u64, Heap)>,
     /// What each place in the windows shows that was ever mapped: heap and tile.
-    shown: HashMap<Place, (u32, u32)>,
+    shown: Map<Place, (u32, u32)>,
     /// Tiles with nothing in them, grouped by heap occupancy.
     free: FreeTiles,
     /// Where each granule's memory lies.
-    places: HashMap<u64, (u32, u32)>,
+    places: Map<u64, (u32, u32)>,
     /// How many hold each granule that somebody holds.
-    held: HashMap<u64, u32>,
+    held: Map<u64, u32>,
     /// How many need the title's own memory in each granule that somebody needs it in ([`Wants`]).
-    meant: HashMap<u64, Meant>,
+    meant: Map<u64, Meant>,
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
     /// In which frame each of those was left the last time.
-    left: HashMap<u64, u64>,
+    left: Map<u64, u64>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -689,8 +690,8 @@ impl Second {
         Self {
             from,
             granules,
-            of: HashMap::new(),
-            at: HashMap::new(),
+            of: Map::default(),
+            at: Map::default(),
             free: ShortRanges::new(granules),
         }
     }
@@ -751,13 +752,13 @@ impl Space {
                 vacant: BTreeSet::new(),
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
-                shown: HashMap::new(),
+                shown: Map::default(),
                 free: FreeTiles::new(),
-                places: HashMap::new(),
-                held: HashMap::new(),
-                meant: HashMap::new(),
+                places: Map::default(),
+                held: Map::default(),
+                meant: Map::default(),
                 leaving: VecDeque::new(),
-                left: HashMap::new(),
+                left: Map::default(),
             }),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
@@ -952,14 +953,40 @@ impl Space {
 
     /// The same for an address nothing was put at yet: a view may name it (what has no memory reads as nothing).
     pub(crate) fn place_of_any(&self, address: u64) -> Option<(&ID3D12Resource, u64)> {
+        self.resolve_any(address).map(|(r, at, _, _)| (r, at))
+    }
+
+    /// Resolve a buffer resource, offset within it, remaining room, and GPU VA in one lookup,
+    /// creating the step window on demand if nothing was put there yet.
+    #[inline]
+    pub(crate) fn resolve_any(&self, address: u64) -> Option<(&ID3D12Resource, u64, u64, u64)> {
         if address >= SPAN {
             return None;
         }
-        if self.shown(address).is_none() && self.window_at(address).is_none() {
-            let _one = self.lock();
-            self.window(address / STEP).ok()?;
+        let step = address / STEP;
+        let idx = ((address / GRANULE) % PER) as usize;
+        if let Some(part) = self.part(step) {
+            let block = part.shown_at[idx].load(Acquire) & BLOCK;
+            if block != 0 {
+                let s = self.shown[usize::from(block) - 1].get()?;
+                let at = address - s.from;
+                return Some((&s.resource, at, s.to - address, s.va + at));
+            }
+            if let Some(w) = part.window.get() {
+                let at = address % STEP;
+                return Some((&w.resource, at, 2 * STEP - at, w.va + at));
+            }
         }
-        self.place(address)
+        let w = {
+            let _one = self.lock();
+            if let Some(s) = self.shown(address) {
+                let at = address - s.from;
+                return Some((&s.resource, at, s.to - address, s.va + at));
+            }
+            self.window(step).ok()?
+        };
+        let at = address % STEP;
+        Some((&w.resource, at, 2 * STEP - at, w.va + at))
     }
 
     /// The title address of one the processor used: the engine writes its arena where the card's memory is mapped, and hands such a
@@ -1593,29 +1620,33 @@ impl Space {
             }
             if self.granule(g) == 0 {
                 // (A mapping that failed half way left a place without a window: it is used now.)
-                if !b.places.contains_key(&g) {
-                    if b.free.is_empty() {
-                        let hurry = std::time::Instant::now();
-                        self.deal(b, self.pieces()?);
-                        self.counts.at_once.fetch_add(1, Relaxed);
-                        slow::spent(On::Heaps, hurry.elapsed());
+                let tile = match b.places.get(&g).copied() {
+                    Some(tile) => tile,
+                    None => {
+                        if b.free.is_empty() {
+                            let hurry = std::time::Instant::now();
+                            self.deal(b, self.pieces()?);
+                            self.counts.at_once.fetch_add(1, Relaxed);
+                            slow::spent(On::Heaps, hurry.elapsed());
+                        }
+                        // Pack the fullest active heap first so sparse and retiring heaps drain cleanly.
+                        let tile = b.free.take(&mut b.heaps).ok_or("no tile")?;
+                        let h = &b.heaps[tile.0 as usize];
+                        if h.used == 1 && h.there().on_card {
+                            card::stays(&self.device, &h.there().heap, false);
+                        }
+                        b.places.insert(g, tile);
+                        tile
                     }
-                    // Pack the fullest active heap first so sparse and retiring heaps drain cleanly.
-                    let tile = b.free.take(&mut b.heaps).ok_or("no tile")?;
-                    let h = &b.heaps[tile.0 as usize];
-                    if h.used == 1 && h.there().on_card {
-                        card::stays(&self.device, &h.there().heap, false);
-                    }
-                    b.places.insert(g, tile);
-                }
-                runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
+                };
+                runs.add(g / PER, 0, (g % PER) as u32, tile);
                 if let Some(second) = &b.second {
                     for alias in second.at.get(&g).into_iter().flatten() {
-                        runs.add(second.from / STEP, 0, (second.from % STEP / GRANULE) as u32 + u32::from(alias.slot), b.places[&g]);
+                        runs.add(second.from / STEP, 0, (second.from % STEP / GRANULE) as u32 + u32::from(alias.slot), tile);
                     }
                 }
                 for (step, earlier, to) in self.seen_earlier(g) {
-                    runs.add(step, earlier, to, b.places[&g]);
+                    runs.add(step, earlier, to, tile);
                 }
                 fresh.push(g);
             }
@@ -2241,6 +2272,38 @@ mod tests {
         assert_eq!(heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD, in_place(&gpu.device));
         if std::env::var("LARP_RESIZABLE_BAR").is_ok_and(|v| turned_off(&v)) {
             assert!(!in_place(&gpu.device));
+        }
+    }
+
+    #[test]
+    fn resolve_any_matches_place_room_and_va() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let addr = (7u64 << 30) + 0x120;
+        let (r, at, room, va) = space.resolve_any(addr).expect("resolved");
+        let (r2, at2) = space.place(addr).expect("place");
+        assert_eq!(r, r2);
+        assert_eq!(at, at2);
+        assert_eq!(room, space.room(addr));
+        assert_eq!(va, space.va(addr));
+        assert!(space.resolve_any(SPAN).is_none());
+        // Also cover the shown-in-place (`block != 0`) branch.
+        // SAFETY: dedicated allocation freed below after the test finishes.
+        let mem = unsafe { VirtualAlloc(None, GRANULE as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if !mem.is_null() {
+            let shown_addr = mem as u64 + 0x40;
+            if space.show(shown_addr, 256, Wants::Perhaps).is_ok_and(|ok| ok) {
+                let (sr, sat, sroom, sva) = space.resolve_any(shown_addr).expect("resolved shown");
+                let (sr2, sat2) = space.place(shown_addr).expect("place shown");
+                assert_eq!(sr, sr2);
+                assert_eq!(sat, sat2);
+                assert_eq!(sroom, space.room(shown_addr));
+                assert_eq!(sva, space.va(shown_addr));
+            }
+            // SAFETY: matches VirtualAlloc above, and `space` is dropped before returning.
+            drop(space);
+            unsafe { let _ = VirtualFree(mem, 0, MEM_RELEASE); }
         }
     }
 
