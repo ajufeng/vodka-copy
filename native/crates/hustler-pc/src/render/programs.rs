@@ -290,7 +290,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again and {} of those wanted once more ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} created during play and made at once, {} draws waited for one of them; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} early requests ({} resident hits), {} draws waited for one of them; {} compiler starts across all worker queues; {} root signatures; {}; {} drawn with so far, in all runs",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -307,7 +307,9 @@ impl Programs {
             n(&c.without),
             n(&c.waited_us) / 1000,
             n(&c.soon),
+            s.soon_resident,
             n(&c.soon_late),
+            s.compile_starts,
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len)
