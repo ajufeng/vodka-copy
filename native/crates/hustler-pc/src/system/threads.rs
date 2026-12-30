@@ -216,6 +216,18 @@ fn engine_mask() -> Option<usize> {
     preferred_engine_mask(&host_topology()?, mode, process)
 }
 
+/// How many processors this process may run on. (`available_parallelism` does not see that somebody left it only some of them.)
+pub(crate) fn processors() -> usize {
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: query our own process into writable masks. A mask cannot describe multiple groups.
+    let known = unsafe { GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) != 0 };
+    allowed(known.then_some(process), std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+fn allowed(mask: Option<usize>, all: usize) -> usize {
+    mask.filter(|&mask| mask != 0).map_or(all, |mask| mask.count_ones() as usize)
+}
+
 /// Only the first thread and workers entering through the game's imports come here. Host workers keep the process mask.
 fn place_engine_thread() {
     static MASK: OnceLock<Option<usize>> = OnceLock::new();
@@ -572,6 +584,15 @@ mod tests {
         }
         boost::finished();
         assert_eq!(boost::snapshot(), (None, 0));
+    }
+
+    #[test]
+    fn processors_are_those_the_process_may_use() {
+        assert_eq!(allowed(Some(0xff), 12), 8);
+        assert_eq!(allowed(Some(0b1010_1010), 16), 4);
+        assert_eq!(allowed(None, 96), 96, "several groups");
+        assert_eq!(allowed(Some(0), 6), 6);
+        assert!(processors() >= 1);
     }
 
     #[test]

@@ -200,6 +200,10 @@ The engine cuts the work of a frame into some 5,000 jobs of about 20 microsecond
 once, and whoever has a new one wakes it. On a PC both together cost as much as such a job, and half of that is paid by the thread that has the job, often
 the one the frame waits for. So a worker looks on for 30 microseconds before it sleeps, and counts as awake meanwhile, so that nobody wakes another one for
 what it will find. In a drive through the city 1,069 jobs a frame were found so, and the times asleep went from about 1,350 to 283.
+With 8 processors or fewer (counted are those the process may use) they sleep at once, as the engine has it: all processors are busy there, and a worker that
+looks on keeps a thread with work from running. With 8 of 12 threads of a Ryzen 5 7500F that made 44.7 instead of 42.8 frames a second in the city and 55.7
+instead of 53.7 on a country road.
+
 `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says how long and how many at once, `0` leaves it as the engine has it; several with commas between them take
 turns of ten seconds, and the log tells them apart.
 
