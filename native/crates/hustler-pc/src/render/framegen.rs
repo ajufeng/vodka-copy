@@ -376,16 +376,25 @@ pub(super) fn texture(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, state: 
 pub(super) struct Copies {
     pub(super) depth: ID3D12Resource,
     pub(super) motion: ID3D12Resource,
-    of: [(u64, u32, i32); 2],
+    sizes: [(u64, u32); 2],
     pub(super) resolve: std::sync::OnceLock<super::dlss::resolve::Pass>,
+}
+
+// CopyResource copies every subresource. Only discard properties that we
+// also discard when creating the destination, as in Legacy's input_copies.
+fn copy_description(mut desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    desc.Alignment = 0;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    desc
 }
 
 #[derive(Default)]
 pub(super) struct Sets {
     all: Vec<Arc<Copies>>,
-    next: usize,
+    made_for: Option<[D3D12_RESOURCE_DESC; 2]>,
 }
-static SETS_MADE: Mutex<Sets> = Mutex::new(Sets { all: Vec::new(), next: 0 });
+static SETS_MADE: Mutex<Sets> = Mutex::new(Sets { all: Vec::new(), made_for: None });
 
 /// What the upscaler's call says of a frame.
 #[derive(Clone, Copy)]
@@ -418,7 +427,7 @@ impl Inputs {
 
     pub(super) fn fits(&self) -> bool {
         let s = self.said;
-        s.frame_ms.is_finite() && streamline::fit(s.jitter, s.motion_scale, s.planes, [s.render, s.motion_size], self.copies.of.map(|(w, h, _)| (w, h)))
+        s.frame_ms.is_finite() && streamline::fit(s.jitter, s.motion_scale, s.planes, [s.render, s.motion_size], self.copies.sizes)
     }
 
     #[cfg(test)]
@@ -430,7 +439,7 @@ impl Inputs {
 impl Inputs {
     #[cfg(test)]
     pub(super) fn test(depth: ID3D12Resource, motion: ID3D12Resource, said: Said) -> Self {
-        let copies = Arc::new(Copies { depth, motion, resolve: Default::default(), of: [(0, 0, 0); 2] });
+        let copies = Arc::new(Copies { depth, motion, resolve: Default::default(), sizes: [(0, 0); 2] });
         Self { copies, said, consumed: framewarp::snapshot_consumed(), view: None }
     }
 }
@@ -438,7 +447,7 @@ impl Inputs {
 impl Inputs {
     pub(super) fn warp(&self) -> Option<framewarp::WarpFrameInputs> {
         let s = self.said;
-        let (width, height, _) = self.copies.of[0];
+        let (width, height) = self.copies.sizes[0];
         if s.render.contains(&0) || u64::from(s.render[0]) > width || s.render[1] > height {
             return None;
         }
@@ -459,7 +468,7 @@ pub(super) fn synthetic(depth: &ID3D12Resource, size: [u32; 2], view: View, cons
     // No generation in the hidden-window test. Only the depth is sampled.
     let copies = Arc::new(Copies {
         depth: depth.clone(), motion: depth.clone(), resolve: Default::default(),
-        of: [(size[0].into(), size[1], 41); 2],
+        sizes: [(size[0].into(), size[1]); 2],
     });
     let said = Said {
         frame_ms: 16.0, render: size, motion_size: size, motion_scale: [1.0; 2], jitter: [0.0; 2], reset: false,
@@ -490,25 +499,20 @@ pub(super) unsafe fn copy_into(
     sets: &mut Sets, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, motion: &ID3D12Resource,
 ) -> Result<Arc<Copies>, String> {
     // SAFETY: descriptions of live textures.
-    let descs = unsafe { [depth.GetDesc(), motion.GetDesc()] };
-    let of = descs.each_ref().map(|d| (d.Width, d.Height, d.Format.0));
+    let made_for = unsafe { [depth.GetDesc(), motion.GetDesc()] }.map(copy_description);
     let set = {
-        if sets.all.first().is_some_and(|c| c.of != of) {
-            // (Who still has one keeps it.)
-            (sets.all, sets.next) = (Vec::new(), 0);
+        if sets.made_for != Some(made_for) {
+            // Submitted lists and presents keep their own references.
+            sets.all.clear();
+            sets.made_for = Some(made_for);
         }
         if let Some(free) = sets.all.iter().find(|set| Arc::strong_count(set) == 1) {
             free.clone()
         } else if sets.all.len() < KEPT + SETS {
-            let like = |mut desc: D3D12_RESOURCE_DESC| {
-                desc.Alignment = 0;
-                desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-                desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-                desc
-            };
-            let [d, m] = descs.map(like);
+            let [d, m] = made_for;
             let made = Arc::new(Copies {
-                depth: texture(device, &d, REST)?, motion: texture(device, &m, REST)?, of, resolve: Default::default(),
+                depth: texture(device, &d, REST)?, motion: texture(device, &m, REST)?,
+                sizes: made_for.map(|desc| (desc.Width, desc.Height)), resolve: Default::default(),
             });
             sets.all.push(made.clone());
             made
@@ -857,6 +861,64 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_description_preserves_subresources_and_sampling() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 32,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT(41),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let key = copy_description(desc);
+        assert_eq!(key, copy_description(D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..desc }));
+        for other in [
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..desc },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..desc },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..desc },
+        ] {
+            assert_ne!(key, copy_description(other));
+        }
+    }
+
+    #[test]
+    fn copy_pool_replaces_idle_pairs_when_either_texture_changes_shape() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let mut sets = Sets::default();
+        let mut copy = |depth_mips, motion_layers| {
+            let source = |format, mips, layers| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 32,
+                    DepthOrArraySize: layers, MipLevels: mips, Format: DXGI_FORMAT(format),
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                texture(&gpu.device, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE).unwrap()
+            };
+            let depth = source(41, depth_mips, 1);
+            let motion = source(34, 1, motion_layers);
+            let mut pair = None;
+            // SAFETY: the sources stay in COPY_SOURCE until run waits for the list.
+            gpu.run(|list| unsafe {
+                let copies = copy_into(&mut sets, &gpu.device, list, &depth, &motion).unwrap();
+                assert_eq!(copies.depth.GetDesc().MipLevels, depth_mips);
+                assert_eq!(copies.motion.GetDesc().DepthOrArraySize, motion_layers);
+                pair = Some(copies);
+            });
+            pair.unwrap()
+        };
+        let leased = copy(1, 1);
+        let idle = copy(1, 1);
+        assert!(!Arc::ptr_eq(&leased, &idle));
+        let depth = idle.depth.clone();
+        drop(idle);
+        assert_eq!(copy(1, 1).depth, depth);
+        drop(copy(2, 1));
+        drop(copy(2, 2));
+        assert_eq!(Arc::strong_count(&leased), 1);
+    }
 
     #[test]
     fn f9_reads_the_last_present_for_fsr_and_xess() {
