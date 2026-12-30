@@ -47,11 +47,9 @@ enum PanelPosition {
     TopLeft, TopRight, BottomLeft, BottomRight, TopCenter, BottomCenter,
 }
 
-fn pane(picture: larp_overlay::Picture, at: [u32; 2]) -> Pane {
-    let size = [picture.width, picture.height];
-    let texels = picture.pixels.into_iter().zip(picture.alpha)
-        .map(|([r, g, b], a)| u32::from_le_bytes([b, g, r, a])).collect();
-    Pane { at, size, texels }
+fn pane(picture: impl Into<larp_overlay::canvas::BgraPicture>, at: [u32; 2]) -> Pane {
+    let picture = picture.into();
+    Pane { at, size: picture.size, texels: picture.texels }
 }
 
 #[path = "../../../../../crates/larp-hle/src/settings/menu/pointer.rs"]
@@ -909,8 +907,8 @@ impl Panels {
             return None;
         }
         let opacity = (self.style.panel_opacity.unwrap_or(self.style.opacity) * 100.0).round() as u32;
-        let picture = view.draw_native(&theme.for_opacity(opacity), fitted.scale, opacity);
-        Some(Arc::new(Pane { at: fitted.at, size: [picture.width, picture.height], texels: figures::texels(&picture) }))
+        let picture = view.draw_native_bgra(&theme.for_opacity(opacity), fitted.scale, opacity);
+        Some(Arc::new(pane(picture, fitted.at)))
     }
 
     /// A panel for the picture as it is; `scale`: of the usual size of its text.
