@@ -1510,6 +1510,36 @@ fn a_crash_inside_a_mod_names_it_also_when_natives_starter_ends_with_1() {
 }
 
 #[test]
+fn a_crash_while_native_collects_its_pipelines_keeps_the_games_code() {
+    // The log of issue 1016: the collecting process crashes, the one that waits for it ends with 1.
+    let refused = "2026-12-30T14:42:12.923487Z ERROR hustler_pc::start: the game cannot start: pipeline collection ended with exit code: ";
+    let run = |ended: &str| {
+        let ended = format!("{refused}{ended}. Check the log and retry.");
+        let d = diagnostics(&[
+            "larp: unhandled exception 0x80000003 at larp.exe+0x1ce6e13",
+            "  #0  larp.exe+0x1ce6e13",
+            "  #1  larp.exe+0x293ef38",
+            &ended,
+            "Native game exited with exit code: 1",
+            "Native launch stopped. For the other renderer, select Legacy under Settings > Graphics > Renderer in the desktop launcher.",
+        ]);
+        let tail = d.fault.join("\n");
+        // What `diagnose_exit` takes for the starter's own 1.
+        let code = d.native_exit.or(Some(1)).map(|code| code as i32);
+        let card = crash::classify(code, &d, &tail, &d.stack, None, None);
+        (d.native_exit, serde_json::to_value(card).unwrap())
+    };
+    let (exit, card) = run("0x80000003");
+    assert_eq!(exit, Some(0x8000_0003));
+    assert_eq!(card["id"], "breakpoint");
+    assert_eq!(card["exitCode"], 0x8000_0003u32);
+    assert_eq!((card["faultingModule"].as_str(), card["faultingOffset"].as_u64()), (Some("larp.exe"), Some(0x1ce6e13)));
+    // An end without an exception code says no more than before.
+    let (exit, card) = run("1");
+    assert_eq!((exit, card["id"].as_str()), (None, Some("unknown")));
+}
+
+#[test]
 fn rtss_frames_are_bounded_and_separate_from_title_output() {
     let mut lines = RTSS_AV.to_vec();
     lines.push("  title said: loading");

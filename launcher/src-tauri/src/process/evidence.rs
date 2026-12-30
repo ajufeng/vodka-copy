@@ -480,6 +480,12 @@ impl Diagnostics {
         if let Some(code) = trimmed.strip_prefix("native game exited with exit code: 0x") {
             self.native_exit = u32::from_str_radix(code, 16).ok();
         }
+        // The first start collects the pipelines in a game process of its own. If that one crashes,
+        // Native itself ends with 1 and names the code only here.
+        if let Some((_, code)) = trimmed.split_once("hustler_pc::start: the game cannot start: pipeline collection ended with exit code: 0x") {
+            let code = code.split_once('.').map_or(code, |(code, _)| code);
+            self.native_exit = u32::from_str_radix(code, 16).ok();
+        }
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
         let continuation = std::mem::replace(&mut self.pending_removal, gpu_failure);
