@@ -467,6 +467,13 @@ middle of play and had 3.6 GB less memory from then on; and it is of no use to u
 * the process that compiles says at its end which files these are, and the game deletes them before the driver has opened them there;
 * at every start the driver gets a small program to compile that it cannot know (`driver::wake`), so what it loads and opens, it does then.
 
+**Where Windows keeps nothing for an NVIDIA card**, all of the above is turned around. On a PC with driver 617.14 no folder of `D3DSCache` had a file of
+an NVIDIA card (`_VEN_10DE`), and with the driver's own cache switched off the finished code was nowhere: every start compiled it again. There the game
+and the compiling process leave that cache on. What a check before play left of it stays; what a compile of 8,192 pipelines or more left, or files of
+more than 2 GB, are deleted as before. With the cache on, the step before play compiled 99,617 pipelines in 12.1 and 9.7 minutes (14 threads of a
+7800X3D, 3 GB of cache files, 12-29); with it off, 13 minutes of the same left 24,000 of them to do. 372 pipelines the game drew with, made again from their blobs in the same program (`trial.rs`, 12-29): 14 s and
+30 s of the driver's own threads with the cache off, 1.1 s and 0.4 s with it on, 14 s and 30 s with it off again.
+
 `LARP_PC_RENDER_KEEP=0` does without all of this.
 
 **What a start costs can be tried** (`trial.rs`): with `LARP_PC_RENDER_TRY=<folder>` the process of `LARP_PC_RENDER_COMPILE` makes pipelines as a run does
