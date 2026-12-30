@@ -1343,6 +1343,15 @@ fn constants(f: &Frame) -> abi::Constants {
     }
 }
 
+// A discontinuity discards motion from the old view in both directions.
+fn reset_history(c: &mut abi::Constants, sizes_changed: bool) {
+    if c.reset == abi::TRUE || sizes_changed {
+        c.reset = abi::TRUE;
+        c.clip_to_prev_clip = IDENTITY;
+        c.prev_clip_to_clip = IDENTITY;
+    }
+}
+
 /// Before the host presents a title frame of `size` through Streamline's
 /// swap chain: the frame's constants and tags (with `frame`, the inputs of
 /// its upscaler dispatch; without, tags emptied: a menu or a load), and the
@@ -1408,10 +1417,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         Some((f, token)) => {
             let sizes = [f.render, f.vectors_size, size];
             let mut constants = constants(f);
-            // Other sizes than the last tagged frame's: start anew.
-            if given.sizes != Some(sizes) {
-                constants.reset = abi::TRUE;
-            }
+            reset_history(&mut constants, given.sizes != Some(sizes));
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
             if code != abi::RESULT_OK {
@@ -2334,6 +2340,25 @@ mod tests {
         }
         assert!(within([3840, 1080], (3840, 1080)));
         assert!(within([1280, 720], (3840, 1080)));
+    }
+
+    #[test]
+    fn history_reset_keeps_the_current_camera_and_discards_both_transforms() {
+        // SAFETY: the ABI struct contains only numeric fields and a nullable pointer.
+        let mut moving: abi::Constants = unsafe { std::mem::zeroed() };
+        moving.camera_pos = [5.0, 0.0, 0.0];
+        moving.clip_to_prev_clip = IDENTITY;
+        moving.prev_clip_to_clip = IDENTITY;
+        moving.clip_to_prev_clip[2][0] = 8.0;
+        moving.prev_clip_to_clip[2][0] = -8.0;
+        for (requested, resized, reset) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let mut c = abi::Constants { reset: abi::boolean(requested), ..moving };
+            reset_history(&mut c, resized);
+            assert_eq!(c.reset, abi::boolean(reset));
+            assert_eq!(c.camera_pos, moving.camera_pos);
+            assert_eq!(c.clip_to_prev_clip, if reset { IDENTITY } else { moving.clip_to_prev_clip });
+            assert_eq!(c.prev_clip_to_clip, if reset { IDENTITY } else { moving.prev_clip_to_clip });
+        }
     }
 
     #[test]
