@@ -630,13 +630,18 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
+        let stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
+        if !at.is_multiple_of(ALIGN) || !stretches.iter().any(|&(base, len)| bytes <= len && at.wrapping_sub(base) <= len - bytes) {
+            return false;
+        }
         if self.structures.back(at, bytes).is_err() {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
         }
         self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
-        let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+        let mut taken = self.taken();
+        let before = taken.insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
@@ -647,23 +652,43 @@ impl Rays {
     /// The engine gives an address back (`why`: for whoever looks at it later). `true`: it was ours to deal out, and nobody else has to hear
     /// of it.
     pub(crate) fn given_back(&self, address: u64, why: &'static str) -> bool {
+        self.release(address, why, false)
+    }
+
+    /// Both file callbacks carry only an address. As with heap frees, the engine must finish them before the delay for reuse expires.
+    pub(super) fn file_back(&self, address: u64, why: &'static str) -> bool {
+        self.release(address, why, true)
+    }
+
+    fn release(&self, address: u64, why: &'static str, file: bool) -> bool {
         if !self.holds(address) {
             return false;
         }
         let at = address - self.structures.va;
-        self.notes(why, at, 0);
         let now = self.frame.load(Relaxed);
-        // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
-        let gone = self.taken().remove(&at);
-        if let Some(t) = gone {
+        // The first piece and its stretch have the same address. Serialize the decision with piece(), in the same lock order.
+        let stretches = (!file).then(|| self.dealt.lock().unwrap_or_else(|e| e.into_inner()));
+        // A stale callback must neither retire a different kind of allocation nor pass a GPU address to the engine.
+        let mut taken = self.taken();
+        if let std::collections::hash_map::Entry::Occupied(entry) = taken.entry(at) {
+            if entry.get().file.is_some() != file {
+                return true;
+            }
+            let t = entry.remove();
+            self.notes(why, at, 0);
+            if let Some(owner) = t.file {
+                self.file_event(why, owner, 0, address);
+            }
             self.leaves(at, &t, now);
             return !t.dealt;
         }
-        let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut stretches) = stretches else { return true };
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
+            self.notes(why, at, 0);
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
-            left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
+            for (place, t) in taken.extract_if(|a, _| (at..at + bytes).contains(a)) {
+                self.leaves(place, &t, now);
+            }
             self.structures.leave_bare(at, bytes, now);
             return true;
         }

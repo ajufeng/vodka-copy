@@ -119,8 +119,8 @@ extern "system" fn bytes_copied(to: usize, from: usize, bytes: usize) -> usize {
     if ours {
         // (The entry forgets where the first one was.)
         listening("a file's structure", |s| {
-            if s.r.rays.given_back(from as u64, "copied away") {
-                s.r.rays.file_event("copied away", FileOwner { record: 0, source: 0 }, 0, from as u64);
+            if from != to {
+                s.r.rays.file_back(from as u64, "copied away");
             }
         });
     } else {
@@ -197,8 +197,7 @@ impl State {
             let (count, all) = (get::<u32>(list), get::<usize>(list + 4));
             for one in (0..count as usize).map(|i| all + place::GONE * i) {
                 // (The engine gives back memory of its own itself; a file's belongs to the file.)
-                if get::<u32>(one) & 1 != 0 && self.r.rays.given_back(get(one + 0x10), "its file is gone") {
-                    self.r.rays.file_event("gone", FileOwner { record: 0, source: 0 }, 0, get(one + 0x10));
+                if get::<u32>(one) & 1 != 0 && self.r.rays.file_back(get(one + 0x10), "its file is gone") {
                     put(one + 0x10, 0u64);
                 }
             }

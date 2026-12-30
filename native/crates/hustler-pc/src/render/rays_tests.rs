@@ -27,12 +27,25 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.at(a), None);
     assert_ne!(r.take(1000).unwrap(), a);
     (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    let file = FileOwner { record: 123, source: 456 };
+    assert_eq!(r.take_for(1000, Some(file)).unwrap(), a);
+    assert!(!r.piece(a, 256), "the engine cannot deal out a file allocation");
+    assert!(r.given_back(a, "") && r.at_for(a, Some(file)).is_some());
+    assert!(r.file_back(a, "") && r.file_back(a, "") && r.at(a).is_none());
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
     assert_eq!(r.take(1000).unwrap(), a);
+    assert!(r.file_back(a, "") && r.at(a).is_some() && r.at_for(a, Some(file)).is_none());
 
     // A stretch the engine deals out: pieces are its own to give back, the whole is ours.
     let stretch = r.take_stretch(1 << 20).unwrap();
     assert_eq!(r.at(stretch), None);
+    assert!(!r.piece(a, 256) && !r.piece(stretch + 1, 256) && !r.piece(stretch + 256, 1 << 20));
+    assert!(!r.piece(stretch, u64::MAX) && !r.piece(stretch, 0));
+    assert!(r.file_back(stretch, ""), "a stale file release cannot retire the stretch");
     assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256) && !r.piece(0x7000, 16));
+    assert!(r.piece(stretch, 2048));
+    assert_eq!(r.at(stretch), Some((2048, None)));
+    assert!(r.file_back(stretch + 8192, ""));
     assert_eq!(r.at(stretch + 8192), Some((256, None)));
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
     assert_eq!(r.at(stretch + 8192), None);

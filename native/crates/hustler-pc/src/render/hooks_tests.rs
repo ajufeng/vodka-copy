@@ -648,7 +648,7 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     assert_eq!(registered(1 << 9, 0), [0, 0], "without its geometry it is not there");
 
     // Built where it was to be unpacked; then its bytes are "copied" to be brought up to date from then on.
-    let [_, at] = registered(1 << 9, record);
+    let [_, at] = register_at(moved, 1 << 9, record, second);
     // A copied record still describes the original packed source.
     let lists = [d.m.of(at), d.m.of(other), d.m.of(0u8), d.m.of(0x1111u64)];
     let rays = &d.r.rays;
@@ -656,8 +656,15 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     assert!(rays.at(at).is_some_and(|(_, built)| built.is_some()));
     let copies = at_place!(COPIES, fn(usize, usize, usize) -> usize);
     let own = take(sizes[0], 1);
+    copies(at as usize, at as usize, 1 << 20);
+    back(at);
+    assert!(rays.at(at).is_some(), "only a file release can retire it");
     assert_eq!(copies(own as usize, at as usize, 1 << 20), own as usize);
     assert!(rays.at(at).is_none());
+    copies(at as usize, own as usize, 1 << 20);
+    put(gone + 0x10, own);
+    at_place!(GONE, fn(u32))(2);
+    assert_eq!((rays.at(own), calls()[0].0), (Some((sizes[0], None)), GONE));
     let (from, to) = (d.m.of(0x1234_5678u64), d.m.take(8));
     let rays = &d.r.rays;
     assert_eq!(copies(to, from, 8), to);
