@@ -422,9 +422,9 @@ fn arrange_with(options: Vec<Item>, pads: Vec<Item>, follow: Option<Item>, plays
             headings.push((catalog::FOR_PLAYSTATION, None, false));
         }
         for group in catalog::groups(tab) {
-            let mut entries = Vec::new();
+            let first_item = items.len();
             for &entry in group.items {
-                entries.push(match entry {
+                items.push(match entry {
                     Entry::Option(key) => {
                         assigned.insert(key);
                         // Keep the requested provider's options editable even when it failed.
@@ -532,13 +532,12 @@ fn arrange_with(options: Vec<Item>, pads: Vec<Item>, follow: Option<Item>, plays
                     }
                 });
             }
-            if !group.title.is_empty() && (group.major || !entries.is_empty()) {
+            if !group.title.is_empty() && (group.major || items.len() > first_item) {
                 headings.push((group.title, group.note, group.major));
             }
-            if let Some(first) = entries.first_mut() {
+            if let Some(first) = items.get_mut(first_item) {
                 first.style.headings = std::mem::take(&mut headings);
             }
-            items.extend(entries);
         }
         match tab {
             Tab::Controls if mnk::enabled() => items.push(controls::walk()),

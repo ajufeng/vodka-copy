@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Skip impossible dependencies in long batches of waiting texture uploads.
 // VODKA Continued, 2026-12-27. Use the same effective VRAM budget for texture trimming and reuse.
 // VODKA Continued, 2026-12-26. Reuse the newest matching file texture without scanning its queue.
 // VODKA Continued, 2026-12-26. Drain spare textures in arrival order under memory pressure.
@@ -1320,6 +1321,64 @@ impl Job {
     }
 }
 
+/// The waiting list only grows within one batch. Rule out misses with two bit sets.
+/// Any possible hit, including a collision, still goes through `Job::is_behind`.
+struct Earlier {
+    handles: [u64; 256],
+    textures: [u64; 256],
+    counted: usize,
+    large: bool,
+    filtering: bool,
+}
+
+impl Earlier {
+    fn new(jobs: usize) -> Self {
+        Self { handles: [0; 256], textures: [0; 256], counted: 0, large: jobs >= 128, filtering: false }
+    }
+
+    fn bit(key: u64) -> (usize, u64) {
+        let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50;
+        ((hash >> 6) as usize, 1 << (hash & 63))
+    }
+
+    fn add(&mut self, handle: u64, texture: u64) {
+        let (word, bit) = Self::bit(handle);
+        self.handles[word] |= bit;
+        let (word, bit) = Self::bit(texture);
+        self.textures[word] |= bit;
+    }
+
+    fn possible(&self, handle: u64, texture: u64, kept: Option<u64>) -> bool {
+        let seen = |key| {
+            let (word, bit) = Self::bit(key);
+            self.textures[word] & bit != 0
+        };
+        let (word, bit) = Self::bit(handle);
+        self.handles[word] & bit != 0 || seen(texture) || kept.is_some_and(seen)
+    }
+
+    fn count(&mut self, waiting: &VecDeque<(Instant, Job)>) {
+        for (_, w) in waiting.range(self.counted..) {
+            self.add(w.handle, Arc::as_ptr(&w.into) as u64);
+        }
+        self.counted = waiting.len();
+    }
+
+    fn blocks(&mut self, waiting: &VecDeque<(Instant, Job)>, job: &Job) -> bool {
+        if self.filtering {
+            self.count(waiting);
+            let kept = job.kept.as_ref().map(|(old, _)| Arc::as_ptr(old) as u64);
+            if !self.possible(job.handle, Arc::as_ptr(&job.into) as u64, kept) {
+                return false;
+            }
+        }
+        let blocked = waiting.iter().any(|(_, w)| job.is_behind(w));
+        // Filter after a long miss. Switch back to direct searches for runs of related jobs.
+        self.filtering = !blocked && self.large && waiting.len() >= 256;
+        blocked
+    }
+}
+
 /// The thread that sends textures to the card and says when they are there.
 #[derive(Default)]
 pub(super) struct Worker {
@@ -1399,9 +1458,10 @@ impl Worker {
             let patience = *lock(&card.patience);
             let mut waiting: u64 = self.waiting.iter().map(|(_, j)| j.bytes()).sum();
             let mut ready = Vec::new();
+            let mut earlier = Earlier::new(jobs.len());
             for (since, j) in jobs {
                 let has_time = since.elapsed() < patience && waiting + j.bytes() <= WAITING;
-                if self.waiting.iter().any(|(_, w)| j.is_behind(w)) || has_time && j.into.there().is_none() && !j.into.is_never() {
+                if earlier.blocks(&self.waiting, &j) || has_time && j.into.there().is_none() && !j.into.is_never() {
                     waiting += j.bytes();
                     self.waiting.push_back((since, j));
                 } else {
@@ -1587,6 +1647,24 @@ mod tests {
         assert_eq!((s.longest, s.free.clone()), (100, BTreeMap::from([(0, 100)])));
         assert_eq!(s.take(100), Some(0));
         assert_eq!((s.longest, s.take(1)), (0, None));
+    }
+
+    #[test]
+    fn waiting_handles_destinations_and_kept_sources_are_never_ruled_out() {
+        let mut earlier = Earlier::new(4096);
+        assert!(!earlier.possible(0, 0, None));
+        earlier.add(7, 32);
+        assert!(!earlier.possible(32, 7, Some(7)));
+        for handle in 0..4096 {
+            earlier.add(handle, (handle + 1) * 64);
+        }
+        for handle in 0..4096 {
+            let texture = (handle + 1) * 64;
+            assert!(earlier.possible(handle, 0, None));
+            assert!(earlier.possible(u64::MAX, texture, None));
+            assert!(earlier.possible(u64::MAX, 0, Some(texture)));
+        }
+        assert!(!Earlier::new(4096).possible(7, 32, Some(64)));
     }
 
     #[test]
