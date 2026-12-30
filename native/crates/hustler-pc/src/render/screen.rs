@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Release title pictures when their presentation list retires.
 // VODKA Continued, 2026-12-29. Resize the staging pool only after a successful AMD takeover.
 // VODKA Continued, 2026-12-29. Distinguish AMD's staging copy from pictures given to other generators.
 // VODKA Continued, 2026-12-29. Release completed manual FSR frame generation references before list reuse.
@@ -818,6 +819,10 @@ impl Air {
                 flight.nr = None;
                 if !flight.open {
                     flight.fsr = None;
+                    // A completed slot can outlive the title's texture retirement queue.
+                    if !flight.pictures.is_empty() {
+                        flight.pictures.clear();
+                    }
                 }
             }
         }
