@@ -849,7 +849,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 /// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
 /// effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
-    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let logical = crate::system::threads::effective_engine_threads();
     resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 

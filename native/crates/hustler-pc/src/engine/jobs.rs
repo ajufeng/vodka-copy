@@ -80,9 +80,10 @@ impl Pool {
         unsafe { std::slice::from_raw_parts(self.queues, self.last as usize + 1) }
     }
 
-    /// (Only a look: the lines are everybody's until somebody puts something in.)
+    /// (Only a look: the lines are everybody's until somebody puts something in.
+    /// Check from the highest-priority queue down, matching the engine's take order.)
     fn has_some(&self) -> bool {
-        self.queues().iter().any(|q| q.put.load(Relaxed) != q.taken.load(Relaxed))
+        self.queues().iter().rev().any(|q| q.put.load(Relaxed) != q.taken.load(Relaxed))
     }
 }
 
@@ -95,6 +96,17 @@ struct Look {
 
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
+
+/// Default look-on policy when `LARP_PC_JOB_LOOK` is unset: allow all workers on >12 logical
+/// processors (avoiding shared-counter writes), and cap concurrent spinners on <=12T CPUs so
+/// spinning engine workers do not starve recording and driver threads.
+fn default_look(logical: usize) -> Look {
+    if logical <= 12 {
+        Look { micros: USUAL.micros, at_once: ((logical as u32) / 2).clamp(2, 6) }
+    } else {
+        USUAL
+    }
+}
 
 /// So many of them can take turns, and each has so long.
 const MOST: usize = 4;
@@ -330,8 +342,10 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
 /// `take` takes a job out of a pool. The engine keeps the pool, its optional peer and
 /// their worker counts valid and fixed while their workers run.
 unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: impl Fn(What, u64)) -> usize {
-    /// Between two looks: about a tenth of a microsecond, in which the processor is the neighbour's.
-    const PAUSES: u32 = 8;
+    /// Progressive pause backoff: stay sub-microsecond on the first checks while cutting
+    /// shared queue cache-line bus traffic during longer idle windows.
+    const PAUSES_MIN: u32 = 8;
+    const PAUSES_MAX: u32 = 64;
     if look.micros == 0 {
         return 0;
     }
@@ -353,6 +367,7 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         });
     if !limited || state.looking.0.fetch_add(1, Relaxed) < look.at_once {
         let (begun, most) = (ticks(), u64::from(look.micros) * state.ticks);
+        let mut pauses = PAUSES_MIN;
         let gone = loop {
             for from in [Some(pool), second].into_iter().flatten() {
                 if from.has_some() {
@@ -367,9 +382,10 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
             if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 {
                 break gone;
             }
-            for _ in 0..PAUSES {
+            for _ in 0..pauses {
                 _mm_pause();
             }
+            pauses = (pauses * 2).min(PAUSES_MAX);
         };
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
@@ -380,11 +396,16 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
     found
 }
 
+/// Cache-line padded per-event wake timestamp to eliminate false sharing between adjacent handles.
+#[repr(align(64))]
+struct Woken(AtomicU64);
+
 /// When the worker at an event was last woken. (Two events in the same place: a wrong time now and then in a log.)
-static WOKEN: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+static WOKEN: [Woken; 256] = [const { Woken(AtomicU64::new(0)) }; 256];
+const _: () = assert!(WOKEN.len().is_power_of_two());
 
 fn woken(event: usize) -> &'static AtomicU64 {
-    &WOKEN[(event >> 2) % WOKEN.len()]
+    &WOKEN[(event >> 2) & (WOKEN.len() - 1)].0
 }
 
 fn count(all: impl IntoIterator<Item = (What, u64)>) {
@@ -398,7 +419,9 @@ fn count(all: impl IntoIterator<Item = (What, u64)>) {
 unsafe extern "system" fn sleep(event: usize) -> u32 {
     // SAFETY: the function this stands in for, with its argument.
     let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) };
-    let (now, called) = (ticks(), woken(event).swap(0, Relaxed));
+    let slot = woken(event);
+    let called = if slot.load(Relaxed) != 0 { slot.swap(0, Relaxed) } else { 0 };
+    let now = ticks();
     count([(What::Slept, 1), (What::Late, if called == 0 { 0 } else { now.saturating_sub(called) })]);
     answer
 }
@@ -421,7 +444,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: LARP_PC_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
         }
-        vec![USUAL]
+        vec![default_look(crate::system::threads::effective_engine_threads())]
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let _ = STATE.set(State::new(base, looks));
@@ -572,6 +595,22 @@ mod tests {
         (0..15).for_each(|_| f.one(Duration::from_micros(25_000)));
         (0..5).for_each(|_| f.one(Duration::from_secs(1)));
         assert_eq!((f.count(), f.no_longer(500), f.no_longer(990), f.no_longer(999)), (1000, 16.6, 25.0, 204.7));
+    }
+
+    #[test]
+    fn default_look_caps_small_pools_and_woken_slots_are_cache_line_isolated() {
+        assert_eq!(default_look(1), Look { micros: 30, at_once: 2 });
+        assert_eq!(default_look(2), Look { micros: 30, at_once: 2 });
+        assert_eq!(default_look(4), Look { micros: 30, at_once: 2 });
+        assert_eq!(default_look(8), Look { micros: 30, at_once: 4 });
+        assert_eq!(default_look(12), Look { micros: 30, at_once: 6 });
+        assert_eq!(default_look(13), USUAL);
+        assert_eq!(default_look(16), USUAL);
+        assert_eq!(default_look(32), USUAL);
+        assert!(size_of::<Woken>() >= 64);
+        let a = std::ptr::from_ref(woken(0x100)) as usize;
+        let b = std::ptr::from_ref(woken(0x104)) as usize;
+        assert!(a.abs_diff(b) >= 64);
     }
 
     #[test]
