@@ -1083,9 +1083,8 @@ impl Space {
             return None;
         }
         let step = address / STEP;
-        let idx = ((address / GRANULE) % PER) as usize;
         if let Some(part) = self.part(step) {
-            let block = part.shown_at[idx].load(Acquire) & BLOCK;
+            let block = self.shown_at(address / GRANULE) & BLOCK;
             if block != 0 {
                 let s = self.shown[usize::from(block) - 1].get()?;
                 let at = address - s.from;

@@ -35,6 +35,7 @@ use super::programs::Programs;
 use super::recorder::Renderer;
 use super::sampler_places;
 use super::screen::{Asked, Screen};
+use super::soon;
 use super::space::Space;
 use super::submit::Submission;
 use super::textures::Textures;

@@ -16,7 +16,7 @@ const STAYS: &str = "LARP_PC_PIPELINES_IN_CALL";
 const MOST: usize = 64;
 const STRETCH: Duration = Duration::from_secs(1);
 
-fn on() -> bool {
+pub(super) fn on() -> bool {
     !std::env::var(ASKED).is_ok_and(|v| v.trim() == "0")
 }
 

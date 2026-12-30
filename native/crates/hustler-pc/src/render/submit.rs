@@ -264,7 +264,7 @@ const WAIT_LATE: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
 struct LandScratch {
     completed: Vec<Landing>,
     freed: [Vec<usize>; 2],
-    drop_upscalers: Vec<Arc<dyn Send + Sync>>,
+    drop_assets: Vec<Assets>,
     drop_scenes: Vec<Arc<super::framegen::Copies>>,
 }
 
@@ -482,7 +482,7 @@ impl Submission {
                 // then drop them and run completion hooks unlocked before `still()`/`through()`
                 // can observe the pairs as idle.
                 scratch.drop_scenes.clear();
-                scratch.drop_upscalers.clear();
+                scratch.drop_assets.clear();
                 {
                     let mut pairs = lock(&self.pairs);
                     for l in &scratch.completed {
@@ -491,14 +491,14 @@ impl Submission {
                             if let Some(s) = p.scene.take() {
                                 scratch.drop_scenes.push(s);
                             }
-                            if let Some(u) = p.upscaler.take() {
-                                scratch.drop_upscalers.push(u);
+                            if let Some(held) = p.assets.take() {
+                                scratch.drop_assets.push(held);
                             }
                         }
                     }
                 }
                 scratch.drop_scenes.clear();
-                scratch.drop_upscalers.clear();
+                scratch.drop_assets.clear();
                 let clock = clock::there();
                 for l in &scratch.completed {
                     for Ran { pair, marks, raw, .. } in &l.ran {

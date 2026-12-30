@@ -2377,7 +2377,7 @@ mod tests {
         let _card_test = crate::d3d::tests::one_at_a_time();
         let Some(gpu) = Gpu::get() else { return };
         let card = Card::new(&gpu.device).expect("a card");
-        let block = |mib: u64| card.take(1, mib << 20, &Weak::new()).expect("a stretch").1;
+        let block = |mib: u64| card.take(1, mib << 20, &Weak::new(), None).expect("a heap").expect("a stretch").1;
         let texture = |height| {
             let key = described(3, 1024, height, 1, 1, 28);
             Tex::new(&card, &key, &tiles::layout(&key).expect("a layout"), 0)
@@ -2412,7 +2412,7 @@ mod tests {
         }
         let (before, slack) = card.memory();
         assert!(slack > 256 << 20);
-        card.choose();
+        card.choose(None);
         let closing: Vec<_> = lock(&card.heaps)[1].iter().enumerate().filter_map(|(i, h)| h.as_ref()?.closing.map(|_| i)).collect();
         assert_eq!(closing, [2]);
         assert_eq!(lock(&card.moves).len(), 1);
