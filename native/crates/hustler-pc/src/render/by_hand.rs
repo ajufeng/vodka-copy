@@ -1,5 +1,5 @@
-//! Programs that Radeon RX 9000 cards run in the place of the pack's: what is dearest there, written by hand or changed by rule. Their sources, where
-//! each comes from and what it saves stand in `native/shaders/by_hand`.
+//! Programs that Radeon RX 9000 cards run in the place of the pack's: what is dearest there, written by hand. Their sources, where each
+//! comes from and what it saves stand in `native/shaders/by_hand`; `build.rs` compiles them.
 //!
 //! The pack stays as it is, so nobody's has to be made again. A program is bound what the pack's own is bound: it fits only while that is what it was
 //! written for, and a wrong register would read other data and say nothing. So each stands here with the mark of that binding data, and where the pack
@@ -27,7 +27,8 @@ macro_rules! program {
             stage: Stage::$stage,
             bound: $bound,
             code: include_bytes!(concat!(
-                "../../shaders/by_hand/",
+                env!("OUT_DIR"),
+                "/",
                 $hash,
                 ".",
                 $name,
@@ -38,19 +39,14 @@ macro_rules! program {
 }
 
 /// By rising hash.
-static PROGRAMS: [Program; 24] = [
-    program!(Compute, "compute", "17e736204a05a105", 0x70f7011b35e80b3e),
-    program!(Compute, "compute", "24da8a76ee9d2bda", 0x37a25fc354bc6b4f),
+static PROGRAMS: [Program; 18] = [
     program!(Compute, "compute", "2da4beb386509b77", 0xef707c4304f486fa),
     program!(Compute, "compute", "2dc364df5d3278b8", 0xf4e33f7ffdbc4c7c),
     program!(Compute, "compute", "2f03a2df10503cef", 0x39e791c71c4d5e4f),
-    program!(Compute, "compute", "34992f2b65a789a5", 0xad9a3a294672083a),
     program!(Compute, "compute", "34fb51b8a0312e82", 0x7ac983e29e79ad05),
     program!(Compute, "compute", "39f0e9aeb156a61c", 0x58a1876576fb201a),
     program!(Compute, "compute", "488b12f581b37bfc", 0x68123a49aaf19e5d),
     program!(Mesh, "mesh", "4ee6e34d8e008c63", 0x162512ddb69bec70),
-    program!(Compute, "compute", "5964b734c70b91eb", 0x021fcf54bf59a549),
-    program!(Compute, "compute", "6529806404cec985", 0x0df42345de9e23ad),
     program!(Compute, "compute", "71883e40620a567a", 0xb3f776e6b4f09855),
     program!(Mesh, "mesh", "792314eae4f7da77", 0x298608b66ca75e1a),
     program!(Compute, "compute", "84cab312955c0693", 0xe3a907e49f25bf78),
@@ -58,7 +54,6 @@ static PROGRAMS: [Program; 24] = [
     program!(Compute, "compute", "8f9eb68d0c6dd5cf", 0xca995b1e2cdc72b3),
     program!(Compute, "compute", "93cbd0fbe56c13e3", 0x74f6d66c22d59a1d),
     program!(Compute, "compute", "940c2635dc1312f4", 0xa4849844dbba6c04),
-    program!(Compute, "compute", "982f3cccd5c04294", 0xd51fe69c8b8ec684),
     program!(Mesh, "mesh", "b7a81f5b96f4ca93", 0x57a0dcfc5886dcce),
     program!(Compute, "compute", "bad01f53f53248e5", 0x5a8f6db138154a0c),
     program!(Mesh, "mesh", "ea2eadde55090b27", 0x298608b66ca75e1a),
@@ -91,7 +86,11 @@ pub(super) enum Instead {
 /// program with a `WaveSize`; a driver refuses that one on a card without it.
 fn lanes(code: &[u8]) -> Option<[u32; 2]> {
     let word = |at: usize| Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?));
-    let part = (0..word(28)? as usize).find_map(|n| {
+    let parts = word(28)? as usize;
+    if parts > code.len().saturating_sub(32) / 4 {
+        return None;
+    }
+    let part = (0..parts).find_map(|n| {
         let at = word(32 + 4 * n)? as usize;
         (code.get(at..at + 4)? == b"PSV0").then_some(at + 8)
     })?;
@@ -181,9 +180,37 @@ mod tests {
                 assert_eq!(runs, waves[1] != 0 && (least == 0 || waves.contains(&least)), "{:016x} {waves:?}", p.hash);
             }
         }
-        // `[WaveSize(64)]`, which NVIDIA's cards do not have.
-        assert_eq!(lanes(PROGRAMS.iter().find(|p| p.hash == 0x6529_8064_04ce_c985).unwrap().code), Some([64, 64]));
-        assert!(lanes(b"DXBC").is_none() && lanes(&[0xff; 64]).is_none());
+        // `[WaveSize(32)]`.
+        assert_eq!(lanes(PROGRAMS.iter().find(|p| p.hash == 0x39f0_e9ae_b156_a61c).unwrap().code), Some([32, 32]));
+    }
+
+    /// A container with nothing in it but the part that says the lanes.
+    fn container(parts: u32, lanes: [u32; 2]) -> Vec<u8> {
+        let mut code = vec![0; 28];
+        code.extend(parts.to_le_bytes());
+        code.extend(36u32.to_le_bytes());
+        code.extend(b"PSV0");
+        code.extend([0; 24]);
+        code.extend(lanes.iter().flat_map(|n| n.to_le_bytes()));
+        code
+    }
+
+    #[test]
+    fn the_lanes_are_read_only_from_a_whole_container() {
+        let wide = container(1, [64, 64]);
+        assert_eq!(lanes(&wide), Some([64, 64]));
+        // NVIDIA's cards do not have waves of 64.
+        assert!(!runs_with(&wide, [32, 32]) && runs_with(&wide, [32, 64]) && !runs_with(&wide, [0, 0]));
+        // More parts than there is room for: refused before any is looked at.
+        let room = (wide.len() as u32 - 32) / 4;
+        for parts in [room + 1, u32::MAX] {
+            assert_eq!(lanes(&container(parts, [64, 64])), None);
+        }
+        assert_eq!(lanes(&container(0, [64, 64])), None);
+        for n in 0..wide.len() {
+            assert_eq!(lanes(&wide[..n]), None, "{n}");
+        }
+        assert!(lanes(&[0xff; 64]).is_none());
     }
 
     #[test]
