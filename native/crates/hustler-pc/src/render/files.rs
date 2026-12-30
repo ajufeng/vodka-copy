@@ -128,7 +128,23 @@ pub(crate) enum Seen {
 
 /// Blocks of memory reads go into, by size.
 #[derive(Default)]
-struct Blocks(Mutex<([Vec<usize>; CLASSES], usize)>);
+struct Blocks(Mutex<FreeBlocks>);
+
+/// Only these blocks are idle. A read owns its block until the last user lets go.
+#[derive(Default)]
+struct FreeBlocks([Vec<usize>; CLASSES], usize);
+
+impl Drop for FreeBlocks {
+    fn drop(&mut self) {
+        for (class, blocks) in self.0.iter_mut().enumerate() {
+            let layout = Blocks::layout(Blocks::class_size(class));
+            for at in blocks.drain(..) {
+                // SAFETY: Block::drop returned this allocation to its own class. Nobody took it again.
+                unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+            }
+        }
+    }
+}
 
 /// One of them.
 struct Block {
@@ -147,6 +163,10 @@ impl Blocks {
         (capacity <= LARGEST).then(|| (capacity.trailing_zeros() - LEAST) as usize)
     }
 
+    fn class_size(class: usize) -> usize {
+        1 << (LEAST as usize + class)
+    }
+
     fn layout(capacity: usize) -> std::alloc::Layout {
         std::alloc::Layout::from_size_align(capacity, 64).expect("a texture read")
     }
@@ -159,16 +179,48 @@ impl Blocks {
             b.1 -= capacity;
             Some(at)
         });
-        let at = free.unwrap_or_else(|| {
+        let at = if let Some(at) = free {
+            at
+        } else {
             let layout = Self::layout(capacity);
             // SAFETY: a layout of some size. (Noughts: nobody ever sees what somebody else left there.)
             let at = unsafe { std::alloc::alloc_zeroed(layout) };
             if at.is_null() {
-                std::alloc::handle_alloc_error(layout);
+                return self.recover(bytes);
             }
             at as usize
-        });
+        };
         Block { at, capacity, blocks: self.clone() }
+    }
+
+    #[cold]
+    fn recover(self: &Arc<Self>, bytes: usize) -> Block {
+        let wanted = Self::capacity(bytes);
+        let layout = Self::layout(wanted);
+        let Ok(mut idle) = self.0.lock() else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        if let Some(first) = Self::class(wanted) {
+            for class in first..CLASSES {
+                if let Some(at) = idle.0[class].pop() {
+                    let capacity = Self::class_size(class);
+                    idle.1 -= capacity;
+                    drop(idle);
+                    // SAFETY: ours alone, with room for at least the requested class.
+                    unsafe { std::ptr::write_bytes(at as *mut u8, 0, wanted) };
+                    return Block { at, capacity, blocks: self.clone() };
+                }
+            }
+        }
+        let retired = std::mem::take(&mut *idle);
+        drop(idle);
+        drop(retired);
+        // SAFETY: the same non-zero layout as before, after returning the idle allocations.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Block { at: at as usize, capacity: wanted, blocks: self.clone() }
     }
 }
 

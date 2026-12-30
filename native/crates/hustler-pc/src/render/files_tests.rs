@@ -820,6 +820,44 @@ fn large_texture_reads_skip_only_classes_the_pool_cannot_keep() {
 }
 
 #[test]
+fn a_failed_texture_allocation_uses_the_smallest_idle_block_that_fits() {
+    let all = Arc::new(Blocks::default());
+    let small = all.take(4096);
+    let spare = all.take(16384);
+    let big = all.take(32768);
+    let held = all.take(8192);
+    let at = spare.at;
+    // SAFETY: the whole block is ours until it goes back to the pool.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 7, spare.capacity) };
+    drop((small, spare, big));
+
+    let read = all.recover(5000);
+    assert_eq!((read.at, read.capacity), (at, 16384));
+    assert_eq!(lock(&all.0).1, 4096 + 32768);
+    // SAFETY: this block now belongs to the read.
+    let bytes = unsafe { std::slice::from_raw_parts(read.at as *const u8, read.capacity) };
+    assert!(bytes[..8192].iter().all(|&v| v == 0));
+    assert!(bytes[8192..].iter().all(|&v| v == 7));
+    drop(read);
+    assert_eq!(all.take(16384).at, at);
+    drop(held);
+    assert_eq!(lock(&all.0).1, 4096 + 8192 + 16384 + 32768);
+}
+
+#[test]
+fn a_read_larger_than_the_idle_blocks_returns_them_before_retrying() {
+    let all = Arc::new(Blocks::default());
+    let held = all.take(16384);
+    drop((all.take(4096), all.take(8192)));
+    let read = all.recover(12000);
+    assert_eq!(read.capacity, 16384);
+    assert_ne!(read.at, held.at);
+    assert_eq!(lock(&all.0).1, 0);
+    drop((read, held));
+    assert_eq!(lock(&all.0).1, 32768);
+}
+
+#[test]
 fn blocks_of_memory_are_used_again() {
     let all = Arc::new(Blocks::default());
     let at = {
